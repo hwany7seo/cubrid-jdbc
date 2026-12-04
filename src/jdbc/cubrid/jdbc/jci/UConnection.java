@@ -110,7 +110,8 @@ public abstract class UConnection {
     public static final int PROTOCOL_V11 = 11;
     public static final int PROTOCOL_V12 = 12;
     /* CAS-issued session id required (not just optionally checked) for QC/X1 query cancel,
-     * see KVE-2026-1827 and engine ticket CBRD-27389. Mirrors src/broker/cas_protocol.h's
+     * see KVE-2026-1827 and engine ticket CBRD-27389, and the byte-stream transport, uploads and
+     * downloads (UFunctionCode.STREAM_*). Mirrors src/broker/cas_protocol.h's
      * PROTOCOL_V13 (engine) and src/cci/broker_cas_protocol.h's PROTOCOL_V13 (CCI). */
     public static final int PROTOCOL_V13 = 13;
 
@@ -172,6 +173,9 @@ public abstract class UConnection {
     protected static final byte CAS_INFO_FLAG_MASK_AUTOCOMMIT = 0x01;
     protected static final byte CAS_INFO_FLAG_MASK_FORCE_OUT_TRAN = 0x02;
     protected static final byte CAS_INFO_FLAG_MASK_NEW_SESSION_ID = 0x04;
+    protected static final byte CAS_INFO_FLAG_MASK_STREAM_OPEN = 0x08;
+    /* 0 in every reply from the stream protocol (CUBRID/cubrid#8019) on; a CAS before it sends 1 */
+    private static final int CAS_INFO_FLAG_MASK_RESERVED = 0xF0;
 
     /* broker info */
     protected static final int BROKER_INFO_SIZE = 8;
@@ -187,6 +191,11 @@ public abstract class UConnection {
     public static final String ZERO_DATETIME_BEHAVIOR_CONVERT_TO_NULL = "convertToNull";
     public static final String ZERO_DATETIME_BEHAVIOR_EXCEPTION = "exception";
     public static final String ZERO_DATETIME_BEHAVIOR_ROUND = "round";
+    /*
+     * show a zero date as it is ("0000-00-00 ..."): getObject and getString give it as a String;
+     * getDate, getTime, getTimestamp and the java.time getters refuse it (ER_ILLEGAL_TIMESTAMP)
+     */
+    public static final String ZERO_DATETIME_BEHAVIOR_CONVERT_TO_STRING = "convertToString";
 
     public static final String RESULT_WITH_CUBRID_TYPES_YES = "yes";
     public static final String RESULT_WITH_CUBRID_TYPES_NO = "no";
@@ -238,6 +247,8 @@ public abstract class UConnection {
     protected UTimedDataInputStream input;
     protected DataOutputStream output;
     protected UOutputBuffer outBuffer;
+
+    private final UStream stream = new UStream(this);
 
     // jci 3.0
 
@@ -512,6 +523,11 @@ public abstract class UConnection {
     // UFunctionCode.GET_SCHEMA_INFO
     public synchronized UStatement getSchemaInfo(
             int type, String arg1, String arg2, byte flag, int shard_id) {
+        return getSchemaInfo(type, arg1, arg2, null, flag, shard_id);
+    }
+
+    public synchronized UStatement getSchemaInfo(
+            int type, String arg1, String arg2, String arg3, byte flag, int shard_id) {
         UStatement returnValue = null;
 
         errorHandler = new UError(this);
@@ -523,7 +539,9 @@ public abstract class UConnection {
             errorHandler.setErrorCode(UErrorCode.ER_SCHEMA_TYPE);
             return null;
         }
-        if (flag < 0 || flag > 3) {
+        boolean hasParameterPattern =
+                type == USchType.SCH_PROCEDURE_COLUMNS || type == USchType.SCH_FUNCTION_COLUMNS;
+        if (flag < 0 || flag > (hasParameterPattern ? 7 : 3)) {
             errorHandler.setErrorCode(UErrorCode.ER_ILLEGAL_FLAG);
             return null;
         }
@@ -541,6 +559,7 @@ public abstract class UConnection {
             outBuffer.addByte(flag);
 
             outBuffer.addInt(shard_id);
+            if (arg3 != null) outBuffer.addStringWithNull(arg3);
 
             UInputBuffer inBuffer;
             inBuffer = send_recv_msg();
@@ -1326,7 +1345,9 @@ public abstract class UConnection {
         outBuffer.addByte(flag);
         outBuffer.addByte(getAutoCommit() ? (byte) 1 : (byte) 0);
 
-        while (deferred_close_handle.isEmpty() != true) {
+        /* With a stream open the CAS refuses the whole PREPARE, closes included, so they wait for
+         * the first PREPARE after the stream. */
+        while (!isStreamOpen() && deferred_close_handle.isEmpty() != true) {
             Integer close_handle = (Integer) deferred_close_handle.remove(0);
             outBuffer.addInt(close_handle.intValue());
         }
@@ -1580,30 +1601,11 @@ public abstract class UConnection {
     }
 
     public boolean isErrorCommunication(int error) {
-        switch (error) {
-            case UErrorCode.ER_COMMUNICATION:
-            case UErrorCode.ER_ILLEGAL_DATA_SIZE:
-            case UErrorCode.CAS_ER_COMMUNICATION:
-                return true;
-            default:
-                return false;
-        }
+        return ReconnectPolicy.isErrorCommunication(error);
     }
 
     public boolean isErrorToReconnect(int error) {
-        if (isErrorCommunication(error)) {
-            return true;
-        }
-
-        switch (error) {
-            case -111: // ER_TM_SERVER_DOWN_UNILATERALLY_ABORTED
-            case -199: // ER_NET_SERVER_CRASHED
-            case -224: // ER_OBJ_NO_CONNECT
-            case -677: // ER_BO_CONNECT_FAILED
-                return true;
-            default:
-                return false;
-        }
+        return ReconnectPolicy.isErrorToReconnect(error);
     }
 
     public int getLockTimeout() {
@@ -1870,6 +1872,7 @@ public abstract class UConnection {
     }
 
     void clientSocketClose() {
+        forgetStreamOpen();
         try {
             needReconnection = true;
             if (client != null) {
@@ -1890,12 +1893,11 @@ public abstract class UConnection {
         UInputBuffer inputBuffer;
         requestInProgress = true;
         try {
-            outBuffer.sendData();
             /* set cas info to UConnection member variable and return InputBuffer */
             if (timeout > 0) {
-                inputBuffer = receive(timeout * 1000 + READ_TIMEOUT);
+                inputBuffer = exchange(timeout * 1000 + READ_TIMEOUT);
             } else {
-                inputBuffer = receive(0);
+                inputBuffer = exchange(0);
             }
         } finally {
             requestInProgress = false;
@@ -1919,9 +1921,8 @@ public abstract class UConnection {
         UInputBuffer inputBuffer;
         requestInProgress = true;
         try {
-            outBuffer.sendData();
             /* set cas info to UConnection member variable and return InputBuffer */
-            inputBuffer = receive(0);
+            inputBuffer = exchange(0);
         } finally {
             requestInProgress = false;
         }
@@ -1937,6 +1938,44 @@ public abstract class UConnection {
             createJciException(UErrorCode.ER_COMMUNICATION);
         }
         return send_recv_msg(true);
+    }
+
+    /*
+     * Sends the request and takes the reply. A request that gets no whole reply clears the
+     * STREAM_OPEN bit of the last one: the CAS that reported the stream may be gone, and the
+     * stream with it. A server error is a reply, and its CAS info is the current one.
+     */
+    private UInputBuffer exchange(int headerTimeout) throws UJciException, IOException {
+        try {
+            outBuffer.sendData();
+            return receive(headerTimeout);
+        } catch (IOException e) {
+            forgetStreamOpen();
+            throw e;
+        } catch (UJciException e) {
+            if (e.getJciError() != UErrorCode.ER_DBMS) {
+                forgetStreamOpen();
+            }
+            throw e;
+        }
+    }
+
+    /*
+     * Did the last reply come from a CAS without the stream protocol? Such a CAS leaves every bit
+     * above the three older masks at 1, and develop builds between CBRD-27389 and CUBRID/cubrid#8019
+     * report PROTOCOL_V13 all the same. From #8019 on the reserved bits are 0, so a CAS that one day
+     * defines one of them still reads as knowing the stream protocol.
+     */
+    boolean casPredatesStreams() {
+        return casInfo != null
+                && (casInfo[CAS_INFO_ADDITIONAL_FLAG] & CAS_INFO_FLAG_MASK_RESERVED)
+                        == CAS_INFO_FLAG_MASK_RESERVED;
+    }
+
+    private void forgetStreamOpen() {
+        if (casInfo != null) {
+            casInfo[CAS_INFO_ADDITIONAL_FLAG] &= ~CAS_INFO_FLAG_MASK_STREAM_OPEN;
+        }
     }
 
     private UInputBuffer receive(int headerTimeout) throws UJciException, IOException {
@@ -1965,6 +2004,29 @@ public abstract class UConnection {
 
     public int brokerProtocolVersion() {
         return protocolVersion;
+    }
+
+    /* The byte-stream requests (UFunctionCode.STREAM_*) on this connection. */
+    public UStream getStream() {
+        return stream;
+    }
+
+    /*
+     * Is a stream open on this connection? The server reports it in every
+     * reply. While it is, the statement that opened it is unfinished: the
+     * bytes are still to come, and in auto-commit the CAS, not the driver,
+     * commits at the stream's END.
+     *
+     * Older servers leave every bit above the three known masks at 1, so the
+     * answer is only meaningful from PROTOCOL_V13 on, and from a CAS that knows
+     * the stream protocol (casPredatesStreams ()). A request that got no reply
+     * clears the bit (exchange ()).
+     */
+    public boolean isStreamOpen() {
+        if (protocolVersion < PROTOCOL_V13 || casInfo == null || casPredatesStreams()) {
+            return false;
+        }
+        return (casInfo[CAS_INFO_ADDITIONAL_FLAG] & CAS_INFO_FLAG_MASK_STREAM_OPEN) != 0;
     }
 
     @Deprecated
