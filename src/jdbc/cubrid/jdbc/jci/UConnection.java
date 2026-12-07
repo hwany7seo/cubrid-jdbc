@@ -2164,8 +2164,14 @@ public abstract class UConnection {
             }
         } catch (UJciException e) {
             logException(e);
+            /* a server error is a whole reply; any other error may leave part of
+             * the reply on the socket, so drop the connection as UStream does */
+            if (e.getJciError() != UErrorCode.ER_DBMS) {
+                clientSocketClose();
+            }
         } catch (IOException e) {
             logException(e);
+            clientSocketClose();
         } finally {
             /* the marks are cleared whether the request succeeded or not; the
              * server frees what was not closed when the connection ends. */

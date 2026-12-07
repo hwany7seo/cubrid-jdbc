@@ -625,6 +625,11 @@ public class UStatement implements AutoCloseable {
             synchronized (relatedConnection) {
                 relatedConnection.flushDeferredCursorClose();
             }
+            /* a flush that lost its reply drops the connection, which closes
+             * every pooled statement, this one included */
+            if (isClosed) {
+                return;
+            }
         }
         relatedConnection.pooled_ustmts.remove(this);
         /* statement (handle) being freed → drop any deferred cursor close for it */

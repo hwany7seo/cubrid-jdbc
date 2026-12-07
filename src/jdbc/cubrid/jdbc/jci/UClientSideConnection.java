@@ -357,10 +357,16 @@ public class UClientSideConnection extends UConnection {
             if (client != null
                     && hasDeferredCursorClose()
                     && (type == false || !getAutoCommit() || isConnectedToProxy())) {
+                byte statusBeforeFlush = getCASInfoStatus();
                 flushDeferredCursorClose();
-                if (client == null || isClosed) {
+                /* A flush that lost its reply drops the connection, so END_TRAN is
+                 * not sent (client == null below). A transaction open on it is lost
+                 * too: report that as END_TRAN's own failure would be (the code
+                 * after this block drops the error of a rollback, as before). With
+                 * none open there is nothing to end, and the next request
+                 * reconnects as usual. */
+                if (client == null && statusBeforeFlush != CAS_INFO_STATUS_INACTIVE) {
                     errorHandler.setErrorCode(UErrorCode.ER_COMMUNICATION);
-                    return;
                 }
             }
 
