@@ -709,8 +709,11 @@ public class UStatement implements AutoCloseable {
         if (relatedConnection.isConnectedToCubrid() == false) {
             return;
         }
-        /* with a stream open the CAS refuses the close; the cursor goes when its statement runs again or closes */
+        /* with a stream open the CAS refuses the close. Defer it where the broker
+         * takes batched closes: the flush holds it until the stream is over.
+         * Otherwise the cursor goes when its statement runs again or closes. */
         if (relatedConnection.isStreamOpen()) {
+            relatedConnection.deferCursorClose(this);
             return;
         }
 

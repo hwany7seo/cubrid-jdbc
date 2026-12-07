@@ -107,12 +107,16 @@ public final class UStream {
      * internal-LOB (kind 1). */
     // UFunctionCode.STREAM_END
     public long end() {
-        return request(UFunctionCode.STREAM_END, NO_ARGUMENTS, UInputBuffer::readLong);
+        long result = request(UFunctionCode.STREAM_END, NO_ARGUMENTS, UInputBuffer::readLong);
+        conn.flushDeferredCursorCloseAfterStream();
+        return result;
     }
 
     // UFunctionCode.STREAM_ABORT
     public int abort() {
-        return (int) request(UFunctionCode.STREAM_ABORT, NO_ARGUMENTS, UInputBuffer::getResCode);
+        int result = (int) request(UFunctionCode.STREAM_ABORT, NO_ARGUMENTS, UInputBuffer::getResCode);
+        conn.flushDeferredCursorCloseAfterStream();
+        return result;
     }
 
     /* The open may bring the first piece of at most firstMax bytes into buf. reply[0] gets its

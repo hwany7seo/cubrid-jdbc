@@ -2139,6 +2139,13 @@ public abstract class UConnection {
             clearDeferredCursorClose();
             return;
         }
+        /* An open upload is one statement still running: the CAS refuses
+         * CURSOR_CLOSE (-1220) until STREAM_END or STREAM_ABORT. Keep the marks,
+         * so the closes go with the next flush after the stream (the next
+         * deferred close, END_TRAN or the scheduler), instead of being lost. */
+        if (isStreamOpen()) {
+            return;
+        }
         UFunctionCode code = UFunctionCode.CURSOR_CLOSE;
         try {
             boolean any = false;
@@ -2166,6 +2173,17 @@ public abstract class UConnection {
         }
     }
 
+    /*
+     * After STREAM_END or STREAM_ABORT: closes that reached the batch size while
+     * the upload held them (flushDeferredCursorClose waits for the stream) go now,
+     * instead of waiting for the next close, END_TRAN or the scheduler TTL.
+     */
+    synchronized void flushDeferredCursorCloseAfterStream() {
+        if (deferredCursorCloseCount >= DEFERRED_CURSOR_CLOSE_MAX && !isStreamOpen()) {
+            flushDeferredCursorClose();
+        }
+    }
+
     private void registerDeferredCursorClose() {
         if (!holdableRegistered) {
             holdableRegistered = true;
@@ -2189,7 +2207,8 @@ public abstract class UConnection {
                     || isClosed
                     || needReconnection
                     || client == null
-                    || isConnectedToCubrid() == false) {
+                    || isConnectedToCubrid() == false
+                    || isStreamOpen()) {
                 return;
             }
             long now = System.currentTimeMillis();
