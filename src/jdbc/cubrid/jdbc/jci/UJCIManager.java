@@ -51,10 +51,22 @@ public abstract class UJCIManager {
     static ArrayList<UUrlCache> url_cache_remove_list;
     static ArrayList<WeakReference<UConnection>> holdable_conn_list;
 
+    /*
+     * Deferred holdable cursor closes that stay below the batch size
+     * (UConnection.DEFERRED_CURSOR_CLOSE_MAX) are sent once the oldest has
+     * waited this long. A server keeps a holdable result as long as its
+     * connection lives (session_state_timeout spares sessions with an active
+     * connection), so this bounds what an idle connection holds.
+     */
     static final long HOLDABLE_CURSOR_TTL_MILLIS =
-            Long.getLong("cubrid.holdable.cursor.ttl.millis", 5000L); //86400000L This needs to be fixed by the time of release.
+            Long.getLong("cubrid.holdable.cursor.ttl.millis", 24L * 60 * 60 * 1000);
+    /*
+     * How often, in seconds (ticks of JdbcCacheWorker), the scheduler looks for
+     * expired closes. Against a 24-hour TTL a minute adds no meaningful delay,
+     * and it keeps the scan, which visits every registered connection, rare.
+     */
     static final long HOLDABLE_CURSOR_SCAN_TICKS =
-            Long.getLong("cubrid.holdable.cursor.scan.sec", 1L); // 5L This needs to be fixed by the time of release.
+            Long.getLong("cubrid.holdable.cursor.scan.sec", 60L);
 
     static JdbcCacheWorker CACHE_Manager;
     static boolean result_cache_enable = true;

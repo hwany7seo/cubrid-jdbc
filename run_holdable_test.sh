@@ -41,14 +41,14 @@
 #     HOLDABLE_SHARD_ID  shard broker 에서 테스트 테이블을 둘 shard (기본 0)
 #                        shard broker 는 드라이버가 판별한다(proxy 연결): shard_id 힌트를 붙이고
 #                        shard 시나리오 10~13 을 수행한다(9 는 proxy 가 NEXT_RESULT 미지원이라 생략).
-#     HOLDABLE_TTL_MS    스케줄러 TTL ms (기본 10000; 드라이버 기본은 5000)
-#     HOLDABLE_SCAN_SEC  스케줄러 스캔 주기 초 (기본 2; 드라이버 기본은 1)
+#     HOLDABLE_TTL_MS    스케줄러 TTL ms (기본 10000; 드라이버 기본은 86400000 = 24시간)
+#     HOLDABLE_SCAN_SEC  스케줄러 스캔 주기 초 (기본 2; 드라이버 기본은 60)
 #     BROKER_LOG_DIR     broker SQL 로그 디렉터리 (기본 $CUBRID/log/broker/sql_log)
 #
 # 예:
 #   ./run_holdable_test.sh                    # 드라이버 jar 빌드 + 테스트 컴파일 후 실행
 #   ./run_holdable_test.sh 50 verbose         # 소량 + 퍼-op 마커
-#   HOLDABLE_TTL_MS=5000 HOLDABLE_SCAN_SEC=1 ./run_holdable_test.sh 50   # 드라이버 기본값
+#   HOLDABLE_TTL_MS=5000 HOLDABLE_SCAN_SEC=1 ./run_holdable_test.sh 50   # 짧은 TTL 로 빠르게
 #   ./run_holdable_test.sh -c 5000            # 클린 빌드 후 5000회
 #   ./run_holdable_test.sh -s                 # 기존 jar 로 테스트만 다시 컴파일해 실행
 #   JAVA_OPTS="-Dholdable.iters=3000" ./run_holdable_test.sh -n
