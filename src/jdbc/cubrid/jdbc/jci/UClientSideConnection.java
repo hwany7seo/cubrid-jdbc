@@ -374,8 +374,11 @@ public class UClientSideConnection extends UConnection {
              * In autocommit mode the driver ends the transaction itself after
              * every statement; there the pending closes stay deferred (that is
              * where batching saves the round trips) and are bounded by
-             * DEFERRED_CURSOR_CLOSE_MAX. */
-            if (client != null && hasDeferredCursorClose() && (type == false || !getAutoCommit())) {
+             * DEFERRED_CURSOR_CLOSE_MAX, except on a shard proxy, which must not
+             * keep the context on a shard. */
+            if (client != null
+                    && hasDeferredCursorClose()
+                    && (type == false || !getAutoCommit() || isConnectedToProxy())) {
                 flushDeferredCursorClose();
             }
 

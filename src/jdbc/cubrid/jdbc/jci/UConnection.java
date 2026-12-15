@@ -2139,7 +2139,8 @@ public abstract class UConnection {
      * to another client, the shard proxy keeps the context on that CAS and shard).
      * So the pending closes are flushed
      *   - when DEFERRED_CURSOR_CLOSE_MAX are pending,
-     *   - before END_TRAN (commit and rollback, UClientSideConnection.endTransaction).
+     *   - before END_TRAN (commit and rollback, UClientSideConnection.endTransaction),
+     * and on a shard proxy a close is deferred only inside a transaction.
      *
      * All state below is guarded by this UConnection's monitor, the same lock the
      * request paths (execute, fetch, end transaction) use for the socket.
@@ -2163,6 +2164,13 @@ public abstract class UConnection {
     /* whether the close of a holdable result may be deferred now */
     private boolean canDeferCursorClose() {
         if (!supportsBatchedCursorClose()) {
+            return false;
+        }
+        /* outside a transaction (autocommit, or a close after commit) the proxy
+         * would keep the context on this shard for the pending result: the next
+         * query to another shard fails with "Shard id couldn't be changed in a
+         * transaction". Send it at once there. */
+        if (isConnectedToProxy() && getCASInfoStatus() != CAS_INFO_STATUS_ACTIVE) {
             return false;
         }
         return true;
