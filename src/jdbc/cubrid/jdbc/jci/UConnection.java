@@ -292,6 +292,10 @@ public abstract class UConnection {
     boolean skip_checkcas = false;
     Vector<UStatement> pooled_ustmts;
     Vector<Integer> deferred_close_handle;
+    private boolean holdableRegistered = false;
+    /* a request is on the wire; read by the scheduler thread without the monitor */
+    private volatile boolean requestInProgress = false;
+
     private int deferredCursorCloseCount = 0;
     private static final int DEFERRED_CURSOR_CLOSE_MAX = 5;
 
@@ -1951,11 +1955,16 @@ public abstract class UConnection {
     UInputBuffer send_recv_msg(boolean recv_result, int timeout) throws UJciException, IOException {
         byte prev_casinfo[] = casInfo;
         UInputBuffer inputBuffer;
-        /* set cas info to UConnection member variable and return InputBuffer */
-        if (timeout > 0) {
-            inputBuffer = exchange(timeout * 1000 + READ_TIMEOUT);
-        } else {
-            inputBuffer = exchange(0);
+        requestInProgress = true;
+        try {
+            /* set cas info to UConnection member variable and return InputBuffer */
+            if (timeout > 0) {
+                inputBuffer = exchange(timeout * 1000 + READ_TIMEOUT);
+            } else {
+                inputBuffer = exchange(0);
+            }
+        } finally {
+            requestInProgress = false;
         }
 
         if (UJCIUtil.isConsoleDebug()) {
@@ -1973,8 +1982,14 @@ public abstract class UConnection {
 
     UInputBuffer send_recv_msg(boolean recv_result) throws UJciException, IOException {
         byte prev_casinfo[] = casInfo;
-        /* set cas info to UConnection member variable and return InputBuffer */
-        UInputBuffer inputBuffer = exchange(0);
+        UInputBuffer inputBuffer;
+        requestInProgress = true;
+        try {
+            /* set cas info to UConnection member variable and return InputBuffer */
+            inputBuffer = exchange(0);
+        } finally {
+            requestInProgress = false;
+        }
 
         if (UJCIUtil.isConsoleDebug()) {
             printCasInfo(prev_casinfo, casInfo);
@@ -2140,6 +2155,7 @@ public abstract class UConnection {
      * So the pending closes are flushed
      *   - when DEFERRED_CURSOR_CLOSE_MAX are pending,
      *   - before END_TRAN (commit and rollback, UClientSideConnection.endTransaction),
+     *   - by the scheduler once the oldest has waited the TTL (UJCIManager),
      * and on a shard proxy a close is deferred only inside a transaction.
      *
      * All state below is guarded by this UConnection's monitor, the same lock the
@@ -2183,6 +2199,7 @@ public abstract class UConnection {
         stmt.cursorClosePending = true;
         stmt.cursorClosePendingMillis = System.currentTimeMillis();
         deferredCursorCloseCount++;
+        registerDeferredCursorClose();
         if (deferredCursorCloseCount >= DEFERRED_CURSOR_CLOSE_MAX) {
             flushDeferredCursorClose();
         }
@@ -2249,6 +2266,50 @@ public abstract class UConnection {
             /* the marks are cleared whether the request succeeded or not; the
              * server frees what was not closed when the connection ends. */
             clearDeferredCursorClose();
+        }
+    }
+
+    private void registerDeferredCursorClose() {
+        if (!holdableRegistered) {
+            holdableRegistered = true;
+            UJCIManager.registerHoldableConn(this);
+        }
+    }
+
+    /*
+     * Called by the scheduler thread (UJCIManager): flush the pending closes once
+     * the oldest one has waited ttlMillis. Only already closed result sets are
+     * sent. A connection that is running a request is skipped instead of waiting
+     * for its monitor, so a long query on one connection does not stall the
+     * shared worker thread.
+     */
+    void flushExpiredDeferredCursorClose(long ttlMillis) {
+        if (pooled_ustmts == null || isClosed || needReconnection || requestInProgress) {
+            return;
+        }
+        synchronized (this) {
+            if (deferredCursorCloseCount <= 0
+                    || isClosed
+                    || needReconnection
+                    || client == null
+                    || isConnectedToCubrid() == false) {
+                return;
+            }
+            long now = System.currentTimeMillis();
+            boolean expired = false;
+            for (int i = 0; i < pooled_ustmts.size(); i++) {
+                UStatement s = pooled_ustmts.get(i);
+                if (s != null
+                        && s.cursorClosePending
+                        && s.cursorClosePendingMillis > 0
+                        && (now - s.cursorClosePendingMillis) >= ttlMillis) {
+                    expired = true;
+                    break;
+                }
+            }
+            if (expired) {
+                flushDeferredCursorClose();
+            }
         }
     }
 

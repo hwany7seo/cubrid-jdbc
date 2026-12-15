@@ -40,6 +40,7 @@
  */
 package cubrid.jdbc.jci;
 
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Hashtable;
 
@@ -48,6 +49,25 @@ public abstract class UJCIManager {
     static String sysCharsetName;
     static Hashtable<UUrlHostKey, UUrlCache> url_cache_table;
     static ArrayList<UUrlCache> url_cache_remove_list;
+    static ArrayList<WeakReference<UConnection>> holdable_conn_list;
+
+    /*
+     * Deferred holdable cursor closes that stay below the batch size
+     * (UConnection.DEFERRED_CURSOR_CLOSE_MAX) are sent once the oldest has
+     * waited this long. A server keeps a holdable result as long as its
+     * connection lives (session_state_timeout spares sessions with an active
+     * connection), so this bounds what an idle connection holds.
+     */
+    static final long HOLDABLE_CURSOR_TTL_MILLIS =
+            Long.getLong("cubrid.holdable.cursor.ttl.millis", 24L * 60 * 60 * 1000);
+    /*
+     * How often, in seconds (ticks of JdbcCacheWorker), the scheduler looks for
+     * expired closes. Against a 24-hour TTL a minute adds no meaningful delay,
+     * and it keeps the scan, which visits every registered connection, rare.
+     */
+    static final long HOLDABLE_CURSOR_SCAN_TICKS =
+            Long.getLong("cubrid.holdable.cursor.scan.sec", 60L);
+
     static JdbcCacheWorker CACHE_Manager;
     static boolean result_cache_enable = true;
 
@@ -56,6 +76,7 @@ public abstract class UJCIManager {
         sysCharsetName = System.getProperty("file.encoding");
         url_cache_table = new Hashtable<UUrlHostKey, UUrlCache>(10);
         url_cache_remove_list = new ArrayList<UUrlCache>(10);
+        holdable_conn_list = new ArrayList<WeakReference<UConnection>>(10);
 
         try {
             CACHE_Manager = new JdbcCacheWorker();
@@ -107,6 +128,35 @@ public abstract class UJCIManager {
         return url_cache;
     }
 
+    static void registerHoldableConn(UConnection c) {
+        if (c == null) return;
+        synchronized (holdable_conn_list) {
+            holdable_conn_list.add(new WeakReference<UConnection>(c));
+        }
+    }
+
+    static void scanExpiredHoldableCursors() {
+        ArrayList<WeakReference<UConnection>> snapshot;
+        synchronized (holdable_conn_list) {
+            snapshot = new ArrayList<WeakReference<UConnection>>(holdable_conn_list);
+        }
+        for (int i = 0; i < snapshot.size(); i++) {
+            UConnection c = snapshot.get(i).get();
+            if (c == null) continue;
+            try {
+                c.flushExpiredDeferredCursorClose(HOLDABLE_CURSOR_TTL_MILLIS);
+            } catch (Exception e) {
+            }
+        }
+        synchronized (holdable_conn_list) {
+            for (int i = holdable_conn_list.size() - 1; i >= 0; i--) {
+                if (holdable_conn_list.get(i).get() == null) {
+                    holdable_conn_list.remove(i);
+                }
+            }
+        }
+    }
+
     /*
      * delete the UConnection object from connection list
      *
@@ -118,6 +168,8 @@ public abstract class UJCIManager {
 }
 
 class JdbcCacheWorker extends Thread {
+    private long holdableScanTick = 0;
+
     public void run() {
         while (true) {
             try {
@@ -129,6 +181,14 @@ class JdbcCacheWorker extends Thread {
                             uc.remove_expired_stmt(curTime);
                         }
                     }
+                }
+            } catch (Exception e) {
+            }
+
+            try {
+                if (++holdableScanTick >= UJCIManager.HOLDABLE_CURSOR_SCAN_TICKS) {
+                    holdableScanTick = 0;
+                    UJCIManager.scanExpiredHoldableCursors();
                 }
             } catch (Exception e) {
             }
