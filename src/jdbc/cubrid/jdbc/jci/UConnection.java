@@ -292,6 +292,8 @@ public abstract class UConnection {
     boolean skip_checkcas = false;
     Vector<UStatement> pooled_ustmts;
     Vector<Integer> deferred_close_handle;
+    private int deferredCursorCloseCount = 0;
+    private static final int DEFERRED_CURSOR_CLOSE_MAX = 5;
 
     private long beginTime;
 
@@ -1905,6 +1907,7 @@ public abstract class UConnection {
         }
         clearPooledUStatements();
         deferred_close_handle.clear();
+        deferredCursorCloseCount = 0;
     }
 
     private void failIfAborted() throws UJciException {
@@ -2117,6 +2120,128 @@ public abstract class UConnection {
     @Deprecated
     public boolean protoVersionIsAbove(int ver) {
         return protocolVersion >= ver;
+    }
+
+    /*
+     * Deferred holdable-cursor close (PROTOCOL_V13+).
+     *
+     * Instead of a synchronous CURSOR_CLOSE round-trip per holdable
+     * ResultSet.close(), the statement is marked (UStatement.cursorClosePending)
+     * and the pending ones are flushed as one multi-id CAS_FC_CURSOR_CLOSE. flush
+     * iterates pooled_ustmts and closes only statements still pending and not
+     * closed, so a re-executed (live) cursor is never closed by a stale entry.
+     *
+     * Only result sets the application has already closed are ever sent: an open
+     * holdable cursor is never closed by the driver (H1).
+     *
+     * A holdable result the CAS still holds keeps the CAS bound to this client
+     * (as_info->num_holdable_results > 0: a KEEP_CONNECTION=AUTO CAS is not handed
+     * to another client, the shard proxy keeps the context on that CAS and shard).
+     * So the pending closes are flushed
+     *   - when DEFERRED_CURSOR_CLOSE_MAX are pending,
+     *   - before END_TRAN (commit and rollback, UClientSideConnection.endTransaction).
+     *
+     * All state below is guarded by this UConnection's monitor, the same lock the
+     * request paths (execute, fetch, end transaction) use for the socket.
+     */
+    public boolean supportsBatchedCursorClose() {
+        return brokerProtocolVersion() >= PROTOCOL_V13;
+    }
+
+    /*
+     * Defer the CURSOR_CLOSE of stmt's holdable result if allowed now; returns
+     * false when the caller must send it at once.
+     */
+    synchronized boolean deferCursorClose(UStatement stmt) {
+        if (!canDeferCursorClose()) {
+            return false;
+        }
+        addDeferredCursorClose(stmt);
+        return true;
+    }
+
+    /* whether the close of a holdable result may be deferred now */
+    private boolean canDeferCursorClose() {
+        if (!supportsBatchedCursorClose()) {
+            return false;
+        }
+        return true;
+    }
+
+    private void addDeferredCursorClose(UStatement stmt) {
+        if (stmt == null || stmt.cursorClosePending) {
+            return;
+        }
+        stmt.cursorClosePending = true;
+        stmt.cursorClosePendingMillis = System.currentTimeMillis();
+        deferredCursorCloseCount++;
+        if (deferredCursorCloseCount >= DEFERRED_CURSOR_CLOSE_MAX) {
+            flushDeferredCursorClose();
+        }
+    }
+
+    synchronized void removeDeferredCursorClose(UStatement stmt) {
+        if (stmt == null || !stmt.cursorClosePending) {
+            return;
+        }
+        stmt.cursorClosePending = false;
+        stmt.cursorClosePendingMillis = 0;
+        if (deferredCursorCloseCount > 0) {
+            deferredCursorCloseCount--;
+        }
+    }
+
+    synchronized boolean hasDeferredCursorClose() {
+        return deferredCursorCloseCount > 0;
+    }
+
+    private void clearDeferredCursorClose() {
+        if (pooled_ustmts != null) {
+            for (int i = 0; i < pooled_ustmts.size(); i++) {
+                UStatement s = pooled_ustmts.get(i);
+                if (s != null) {
+                    s.cursorClosePending = false;
+                    s.cursorClosePendingMillis = 0;
+                }
+            }
+        }
+        deferredCursorCloseCount = 0;
+    }
+
+    synchronized void flushDeferredCursorClose() {
+        if (deferredCursorCloseCount <= 0 || pooled_ustmts == null) {
+            deferredCursorCloseCount = 0;
+            return;
+        }
+        if (client == null || isConnectedToCubrid() == false) {
+            clearDeferredCursorClose();
+            return;
+        }
+        UFunctionCode code = UFunctionCode.CURSOR_CLOSE;
+        try {
+            boolean any = false;
+            for (int i = 0; i < pooled_ustmts.size(); i++) {
+                UStatement s = pooled_ustmts.get(i);
+                if (s != null && s.cursorClosePending && !s.isClosed()) {
+                    if (!any) {
+                        outBuffer.newRequest(code);
+                        any = true;
+                    }
+                    outBuffer.addInt(s.getServerHandle());
+                }
+            }
+            if (any) {
+                send_recv_msg();
+            }
+        } catch (UJciException e) {
+            logException(e);
+        } catch (IOException e) {
+            logException(e);
+        } finally {
+            /* the marks are cleared whether the request succeeded or not; the
+             * server frees what was not closed when the connection ends. */
+            clearDeferredCursorClose();
+        }
     }
 
     protected void checkReconnect() throws IOException, UJciException {

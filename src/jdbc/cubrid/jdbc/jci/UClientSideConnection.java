@@ -362,6 +362,23 @@ public class UClientSideConnection extends UConnection {
         if (needReconnection == true) return;
 
         try {
+            /* Send the deferred holdable cursor closes before ending the
+             * transaction. They are result sets the application has already
+             * closed, so this keeps H1 (open holdable cursors survive commit),
+             * and it releases them while this client still holds the CAS:
+             * otherwise they keep the CAS bound after the transaction
+             * (KEEP_CONNECTION=AUTO cannot hand it to another client, a shard
+             * proxy keeps the context on that shard), and after a rollback the
+             * results of an earlier committed transaction, which the server
+             * keeps, would never be closed.
+             * In autocommit mode the driver ends the transaction itself after
+             * every statement; there the pending closes stay deferred (that is
+             * where batching saves the round trips) and are bounded by
+             * DEFERRED_CURSOR_CLOSE_MAX. */
+            if (client != null && hasDeferredCursorClose() && (type == false || !getAutoCommit())) {
+                flushDeferredCursorClose();
+            }
+
             if (client != null && getCASInfoStatus() != CAS_INFO_STATUS_INACTIVE) {
                 setBeginTime();
                 checkReconnect();

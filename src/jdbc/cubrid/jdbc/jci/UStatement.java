@@ -96,6 +96,11 @@ public class UStatement implements AutoCloseable {
 
     private UConnection relatedConnection;
     private boolean isClosed;
+
+    /* guarded by relatedConnection's monitor (see UConnection deferred close) */
+    boolean cursorClosePending = false;
+    long cursorClosePendingMillis = 0;
+
     private boolean realFetched;
     private boolean isUpdatable;
     private boolean isSensitive;
@@ -689,6 +694,8 @@ public class UStatement implements AutoCloseable {
             return;
         }
         relatedConnection.pooled_ustmts.remove(this);
+        /* statement (handle) being freed → drop any deferred cursor close for it */
+        relatedConnection.removeDeferredCursorClose(this);
         currentFirstCursor = cursorPosition = totalTupleNumber = fetchedTupleNumber = 0;
         isClosed = true;
         if (stmt_cache != null) {
@@ -774,11 +781,17 @@ public class UStatement implements AutoCloseable {
             return;
         }
 
+        if (relatedConnection.deferCursorClose(this)) {
+            return;
+        }
+
         try {
-            UFunctionCode code = UFunctionCode.CURSOR_CLOSE;
-            outBuffer.newRequest(code);
-            outBuffer.addInt(serverHandler);
-            relatedConnection.send_recv_msg();
+            synchronized (relatedConnection) {
+                UFunctionCode code = UFunctionCode.CURSOR_CLOSE;
+                outBuffer.newRequest(code);
+                outBuffer.addInt(serverHandler);
+                relatedConnection.send_recv_msg();
+            }
         } catch (UJciException e) {
             relatedConnection.logException(e);
             e.toUError(errorHandler);
@@ -963,6 +976,10 @@ public class UStatement implements AutoCloseable {
         UInputBuffer inBuffer = null;
         errorHandler.clear();
         relatedConnection.setShardId(UShardInfo.SHARD_ID_INVALID);
+
+        /* re-executing this handle supersedes any deferred cursor close for it
+         * (server ux_execute -> hm_qresult_end frees the previous result). */
+        relatedConnection.removeDeferredCursorClose(this);
 
         synchronized (relatedConnection) {
             writeExecuteRequest(maxField, isScrollable, queryTimeout, cacheData);
@@ -1192,6 +1209,9 @@ public class UStatement implements AutoCloseable {
         UInputBuffer inBuffer = null;
         errorHandler.clear();
         relatedConnection.setShardId(UShardInfo.SHARD_ID_INVALID);
+
+        /* re-executing this handle supersedes any deferred cursor close for it */
+        relatedConnection.removeDeferredCursorClose(this);
 
         synchronized (relatedConnection) {
             writeExecuteBatchRequest(queryTimeout);
@@ -1952,6 +1972,9 @@ public class UStatement implements AutoCloseable {
             errorHandler.setErrorCode(UErrorCode.ER_IS_CLOSED);
             return false;
         }
+
+        relatedConnection.removeDeferredCursorClose(this);
+
         try {
             synchronized (relatedConnection) {
                 outBuffer.newRequest(UFunctionCode.NEXT_RESULT);
