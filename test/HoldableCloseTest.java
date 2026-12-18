@@ -40,7 +40,8 @@ import cubrid.jdbc.jci.UConnection;
  *   <li>핸들 ID 재사용 정합성 (stmt.close 가 pending 을 무전송 폐기)</li>
  *   <li>다수 open 후 일괄 close (10개 → 5개씩 2묶음)</li>
  *   <li>deferred batch 타임라인: close 1~4 는 전송 없음, 5번째에 5개 한꺼번에</li>
- *   <li>스케줄러 TTL 정리: 방치 커서 + max 미만 pending 이 TTL 후 한 묶음으로 정리</li>
+ *   <li>스케줄러 TTL 정리: max 미만 pending 만 TTL 후 한 묶음으로 정리. 방치한(열린) 커서는 닫지 않고
+ *       TTL 뒤에도 끝까지 읽힘 (H1)</li>
  *   <li>다중 결과: getMoreResults(NEXT_RESULT) 가 pending 을 지워 살아있는 다음 결과를 닫지 않음
  *       (shard proxy 는 NEXT_RESULT 미지원 -> shard 에서는 수행 안 함)</li>
  *   <li>(shard) 여러 shard 를 오가며 close: CAS 가 바뀌는 연결에서 batch 를 proxy 가 응답, 결과 정상</li>
@@ -49,13 +50,17 @@ import cubrid.jdbc.jci.UConnection;
  *   <li>(shard) 다른 shard id 5개뿐인 batch: proxy 가 CAS 없이 응답(구 proxy: assert), 큰 결과 정상</li>
  *   <li>(shard) 큰 holdable 결과를 rs.close() + stmt.close() 한 뒤 다른 shard 로 이동: proxy 는 prepare 에 실린
  *       close handle 을 무시하므로 드라이버가 pending close 를 바로 보내야 CAS 가 풀린다</li>
+ *   <li>(shard) 트랜잭션 밖(autocommit)의 rs.close 는 바로 전송: 재실행마다 cursor_close 1개 (제약)</li>
  * </ol>
  *
  * <p>shard broker: 모든 SQL 에 {@code /*+ shard_id(N) *}{@code /} 힌트를 붙인다. proxy 는 트랜잭션 사이에
  * 연결을 다른 CAS 로 옮길 수 있으므로, 시나리오 1~9 는 큰 holdable 결과(pin)를 열어 둔 채 수행한다.
  * holdable 결과가 남은 CAS 에 proxy 가 연결을 붙잡아 두므로 요청이 한 CAS 로그에 모인다. pin 은
  * 드라이버 TTL 스케줄러에 닫히지 않도록 시나리오마다 다시 연다.
- * shard 에서는 pending 이 있는 statement 를 close 하면 드라이버가 pending close 를 바로 보낸다(proxy 가
+ * shard 에서 close 는 트랜잭션 안에서만 지연된다. 트랜잭션 밖이면 proxy 가 열린 결과 때문에 context 를
+ * 그 shard 에 묶어 다음 쿼리를 다른 shard 로 보낼 수 없으므로 드라이버가 바로 보낸다(시나리오 14).
+ * 그래서 지연을 보는 시나리오 1, 6, 7 은 shard 에서 트랜잭션 안에서 수행한다.
+ * 또 pending 이 있는 statement 를 close 하면 드라이버가 pending close 를 바로 보낸다(proxy 가
  * prepare 에 실린 close handle 을 무시하기 때문). 그래서 "stmt.close 는 전송 없음" 기대값이 shard 에서는
  * 전송 수로 바뀐다(구 드라이버의 rs.close 와 같은 비용).</p>
  *
@@ -180,6 +185,12 @@ public class HoldableCloseTest {
             pin(conn);
             testDeferredBatchTimeline(conn, 12);
 
+            // (shard) 트랜잭션 밖 rs.close 는 바로 전송(제약)
+            if (shard) {
+                pin(conn);
+                testShardAutocommitClosesAtOnce(conn, 200);
+            }
+
             // (Case 2) 스케줄러 : TTL 경과 후 방치/미전송 커서가 정리되는지 확인
             testSchedulerTtlCleanup(conn, 4, 3);
 
@@ -227,11 +238,15 @@ public class HoldableCloseTest {
         int scenario = holdable ? 1 : 2;
         String scn = "s" + scenario;
         System.out.println();
-        System.out.println("[RT-SCENARIO:" + scenario + " " + tag + "-autocommit point-select N="
-                + iters + "]  (기대: execute " + iters + "회, cursor_close 0)");
+        // shard: 지연은 트랜잭션 안에서만 일어나므로 트랜잭션 안에서 수행(밖은 시나리오 14)
+        boolean inTran = shard && holdable;
+        System.out.println("[RT-SCENARIO:" + scenario + " " + tag
+                + (inTran ? " point-select in a transaction (shard)" : "-autocommit point-select")
+                + " N=" + iters + "]  (기대: execute " + iters + "회, cursor_close "
+                + (inTran ? 1 : 0) + ")");
 
         boolean prevAuto = conn.getAutoCommit();
-        conn.setAutoCommit(true);
+        conn.setAutoCommit(!inTran);
         blog.mark(conn, scn + ":begin");
         PreparedStatement ps = prepare(conn, POINT_SQL, holdable);
         long t0 = System.nanoTime();
@@ -249,6 +264,7 @@ public class HoldableCloseTest {
             }
         } finally {
             ps.close();
+            if (inTran) conn.commit();
             conn.setAutoCommit(prevAuto);
         }
         long ms = (System.nanoTime() - t0) / 1_000_000L;
@@ -427,7 +443,7 @@ public class HoldableCloseTest {
         try {
             blog.mark(conn, "s6:begin");
             prevAuto = conn.getAutoCommit();
-            conn.setAutoCommit(true);
+            conn.setAutoCommit(!shard); // shard: 지연은 트랜잭션 안에서만
             int opened = 0;
             for (int i = 0; i < N; i++) {
                 ps[i] = prepare(conn, POINT_SQL, true);
@@ -453,6 +469,7 @@ public class HoldableCloseTest {
             boolean ok = crs.next();
             crs.close();
             chk.close();
+            if (shard) conn.commit();
             check("many open-then-close: " + N + "개 open 후 일괄 close, 연결 정상",
                     opened == N && ok, "opened=" + opened + ", postCheck=" + ok);
         } catch (SQLException e) {
@@ -497,7 +514,10 @@ public class HoldableCloseTest {
                 + "  (기대: close 1~4 전송 없음, 5번째에 " + BATCH_MAX + "개 한꺼번에)");
         PreparedStatement[] ps = new PreparedStatement[n];
         ResultSet[] rs = new ResultSet[n];
+        boolean prevAuto = true;
         try {
+            prevAuto = conn.getAutoCommit();
+            conn.setAutoCommit(!shard); // shard: 지연은 트랜잭션 안에서만
             for (int i = 0; i < n; i++) {
                 ps[i] = prepare(conn, POINT_SQL, true);
                 ps[i].setInt(1, i + 1);
@@ -511,6 +531,7 @@ public class HoldableCloseTest {
             }
             for (int i = 0; i < n; i++) closeQuietly(ps[i]);
             blog.mark(conn, "s7:end");
+            if (shard) conn.commit();
         } catch (SQLException e) {
             check("deferred batch: 예외 없이 완료", false, "SQLException: " + e.getMessage());
             for (int i = 0; i < n; i++) {
@@ -518,6 +539,8 @@ public class HoldableCloseTest {
                 closeQuietly(ps[i]);
             }
             return;
+        } finally {
+            restoreAuto(conn, prevAuto);
         }
 
         if (!blog.refresh("s7:end")) {
@@ -557,14 +580,64 @@ public class HoldableCloseTest {
     }
 
     // ------------------------------------------------------------------
+    // (shard) 트랜잭션 밖 rs.close 는 바로 전송(제약)
+    //   proxy 는 열린 holdable 결과가 있으면 context 를 그 shard 에 묶는다. 트랜잭션 밖에서 close 를
+    //   미루면 다음 쿼리를 다른 shard 로 보낼 수 없으므로 드라이버는 바로 보낸다.
+    //   autocommit 재실행 n 회: close 마다 cursor_close 1개(한 요청), 총 n 개.
+    //   목적 1(재실행 시 close 생략)이 shard autocommit 에는 적용되지 않는 비용을 남긴다.
+    // ------------------------------------------------------------------
+    private static void testShardAutocommitClosesAtOnce(Connection conn, int n) {
+        System.out.println();
+        System.out.println("[RT-SCENARIO:14 shard: autocommit rs.close sends at once n=" + n
+                + "]  (기대: close 마다 cursor_close 1개, 총 " + n + ")");
+        boolean prevAuto = true;
+        PreparedStatement ps = null;
+        try {
+            prevAuto = conn.getAutoCommit();
+            conn.setAutoCommit(true);
+            ps = prepare(conn, POINT_SQL, true);
+            blog.mark(conn, "s14:close:0");
+            for (int k = 1; k <= n; k++) {
+                ps.setInt(1, ((k - 1) % ROWS) + 1);
+                ResultSet rs = ps.executeQuery();
+                rs.next();
+                rs.close();
+                blog.mark(conn, "s14:close:" + k);
+            }
+        } catch (SQLException e) {
+            check("shard autocommit: 예외 없이 완료", false, "SQLException: " + e.getMessage());
+            return;
+        } finally {
+            closeQuietly(ps);
+            restoreAuto(conn, prevAuto);
+        }
+        if (!blog.refresh("s14:close:" + n)) {
+            skipCheck("shard autocommit: broker 로그 판정");
+            return;
+        }
+        int bad = 0;
+        int total = 0;
+        for (int k = 1; k <= n; k++) {
+            List<String> seg = blog.segment("s14:close:" + (k - 1), "s14:close:" + k);
+            int cc = BrokerLog.cursorCloses(seg).size();
+            total += cc;
+            if (cc != 1) bad++;
+        }
+        System.out.println("  broker: cursor_close 총 " + total + ", close 직후 1개가 아닌 구간 " + bad);
+        check("shard autocommit: rs.close 마다 cursor_close 1개 바로 전송, 총 " + n,
+                bad == 0 && total == n, "total=" + total + ", 불일치 구간=" + bad);
+    }
+
+    // ------------------------------------------------------------------
     // (Case 2) 스케줄러 TTL 정리
-    //   abandoned 개: executeQuery 후 rs/stmt 를 닫지 않고 방치
+    //   abandoned 개: executeQuery 후 rs/stmt 를 닫지 않고 방치(앱이 아직 쥔 열린 커서)
     //   pending   개: rs.close() 했으나 batch max 미만이라 아직 미전송
     //   앱은 TTL + scan + 여유 만큼 아무 요청도 하지 않는다. 그 사이 broker 로그에
-    //     - (abandoned + pending) 개의 cursor_close 가 한 묶음으로
+    //     - pending 개의 cursor_close 만 한 묶음으로
     //     - opened 마커 기준 [TTL, TTL + scan + 여유] 시점에
-    //   나타나야 한다(스케줄러 데몬이 직접 전송). 이후 앱이 rs/stmt 를 닫아도
-    //   중복 cursor_close 는 없어야 하고 연결은 정상이어야 한다.
+    //   나타나야 한다(스케줄러 데몬이 직접 전송). 방치한 커서는 드라이버가 닫지 않으므로(H1)
+    //   TTL 뒤에도 끝까지 읽혀야 한다. 이후 앱이 rs/stmt 를 닫아도 중복 cursor_close 는
+    //   없어야 하고 연결은 정상이어야 한다.
     // ------------------------------------------------------------------
     private static void testSchedulerTtlCleanup(Connection conn, int abandoned, int pending) {
         System.out.println();
@@ -578,10 +651,10 @@ public class HoldableCloseTest {
         }
         PreparedStatement[] ps = new PreparedStatement[n];
         ResultSet[] rs = new ResultSet[n];
+        int readable = 0;
         try {
             if (shard) {
-                // 스케줄러는 TTL 이 지난 holdable 결과를 모두 닫으므로 pin 도 닫힌다. 대신 열린
-                // 트랜잭션으로 연결을 CAS 에 붙잡아 둔다(autocommit off, 대기 후 commit).
+                // pin 대신 열린 트랜잭션으로 연결을 CAS 에 붙잡아 둔다(autocommit off, 대기 후 commit).
                 conn.setAutoCommit(false);
             }
             for (int i = 0; i < n; i++) {
@@ -600,7 +673,13 @@ public class HoldableCloseTest {
             sleepQuietly(waitMs);
             blog.mark(conn, "s8:waited");
 
-            // 스케줄러가 이미 닫은 커서를 앱이 뒤늦게 close: 중복 전송/오류 없어야 함
+            // H1: 방치한(열린) 커서는 TTL 뒤에도 끝까지 읽혀야 한다(fetchSize 1: 서버 fetch 를 탄다)
+            for (int i = 0; i < abandoned; i++) {
+                int rows = 1;
+                while (rs[i].next()) rows++;
+                if (rows == ROWS) readable++;
+            }
+            // 방치했던 커서를 앱이 뒤늦게 close: 중복 전송/오류 없어야 함
             for (int i = 0; i < abandoned; i++) closeQuietly(rs[i]);
             for (int i = 0; i < n; i++) closeQuietly(ps[i]);
             PreparedStatement chk = prepare(conn, POINT_SQL, true);
@@ -615,6 +694,8 @@ public class HoldableCloseTest {
                 conn.setAutoCommit(true);
             }
             check("scheduler: 정리 이후 연결 정상", connOk, "post-check select 실패");
+            check("scheduler: 방치한(열린) " + abandoned + "개는 닫지 않음, TTL 뒤에도 전체 " + ROWS
+                    + "행 읽힘 (H1)", readable == abandoned, "readable=" + readable + "/" + abandoned);
         } catch (SQLException e) {
             check("scheduler: 예외 없이 완료", false, "SQLException: " + e.getMessage());
             for (int i = 0; i < n; i++) {
@@ -651,8 +732,8 @@ public class HoldableCloseTest {
             System.out.println("  broker: opened 마커 기준 정리 시점 +" + minOff + " ~ +" + maxOff
                     + " ms (허용 " + lo + " ~ " + hi + ")");
         }
-        check("scheduler: TTL 경과 후 " + n + "개(방치 " + abandoned + " + pending " + pending
-                + ") cursor_close", handles.size() == n && distinct(handles) == n,
+        check("scheduler: TTL 경과 후 pending " + pending + "개만 cursor_close (방치 " + abandoned
+                + "개는 제외)", handles.size() == pending && distinct(handles) == pending,
                 "cursor_close=" + handles.size() + " " + handles);
         check("scheduler: 한 요청(한 묶음)으로 정리", groups.size() == 1,
                 "groups=" + groupSizes(groups));
