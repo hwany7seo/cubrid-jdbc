@@ -297,6 +297,8 @@ public abstract class UConnection {
     private volatile boolean requestInProgress = false;
 
     private int deferredCursorCloseCount = 0;
+    /* no later than the oldest pending mark, 0 if none; the scheduler reads it without the lock */
+    private volatile long oldestPendingMillis = 0;
     /* the scheduler dropped the socket; the next request closes the statements */
     private boolean statementsAbandoned = false;
     private static final int DEFERRED_CURSOR_CLOSE_MAX = 5;
@@ -1915,6 +1917,7 @@ public abstract class UConnection {
         statementsAbandoned = false;
         deferred_close_handle.clear();
         deferredCursorCloseCount = 0;
+        oldestPendingMillis = 0;
     }
 
     /* clientSocketClose() for the scheduler: it holds this lock, so it takes no statement lock */
@@ -1933,6 +1936,7 @@ public abstract class UConnection {
         }
         deferred_close_handle.clear();
         deferredCursorCloseCount = 0;
+        oldestPendingMillis = 0;
         statementsAbandoned = true;
     }
 
@@ -2227,6 +2231,9 @@ public abstract class UConnection {
         }
         stmt.cursorClosePending = true;
         stmt.cursorClosePendingMillis = System.currentTimeMillis();
+        if (oldestPendingMillis == 0) {
+            oldestPendingMillis = stmt.cursorClosePendingMillis;
+        }
         deferredCursorCloseCount++;
         registerDeferredCursorClose();
         if (deferredCursorCloseCount >= DEFERRED_CURSOR_CLOSE_MAX) {
@@ -2242,6 +2249,9 @@ public abstract class UConnection {
         stmt.cursorClosePendingMillis = 0;
         if (deferredCursorCloseCount > 0) {
             deferredCursorCloseCount--;
+        }
+        if (deferredCursorCloseCount == 0) {
+            oldestPendingMillis = 0;
         }
     }
 
@@ -2260,6 +2270,7 @@ public abstract class UConnection {
             }
         }
         deferredCursorCloseCount = 0;
+        oldestPendingMillis = 0;
     }
 
     synchronized void flushDeferredCursorClose() {
@@ -2269,6 +2280,7 @@ public abstract class UConnection {
     private void flushDeferredCursorClose(boolean byScheduler) {
         if (deferredCursorCloseCount <= 0 || pooled_ustmts == null) {
             deferredCursorCloseCount = 0;
+            oldestPendingMillis = 0;
             return;
         }
         if (client == null || isConnectedToCubrid() == false) {
@@ -2358,6 +2370,10 @@ public abstract class UConnection {
         if (pooled_ustmts == null || isClosed || needReconnection || requestInProgress) {
             return;
         }
+        long oldest = oldestPendingMillis;
+        if (oldest == 0 || System.currentTimeMillis() - oldest < ttlMillis) {
+            return;
+        }
         synchronized (this) {
             if (deferredCursorCloseCount <= 0
                     || isClosed
@@ -2368,19 +2384,20 @@ public abstract class UConnection {
                 return;
             }
             long now = System.currentTimeMillis();
-            boolean expired = false;
+            long min = 0;
             for (int i = 0; i < pooled_ustmts.size(); i++) {
                 UStatement s = pooled_ustmts.get(i);
-                if (s != null
-                        && s.cursorClosePending
-                        && s.cursorClosePendingMillis > 0
-                        && (now - s.cursorClosePendingMillis) >= ttlMillis) {
-                    expired = true;
-                    break;
+                if (s != null && s.cursorClosePending && s.cursorClosePendingMillis > 0) {
+                    if (min == 0 || s.cursorClosePendingMillis < min) {
+                        min = s.cursorClosePendingMillis;
+                    }
                 }
             }
-            if (expired) {
+            if (min != 0 && now - min >= ttlMillis) {
                 flushDeferredCursorClose(true);
+            } else {
+                /* the oldest mark went (run again or closed): make the bound exact */
+                oldestPendingMillis = min;
             }
         }
     }
