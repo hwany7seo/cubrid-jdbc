@@ -297,6 +297,8 @@ public abstract class UConnection {
     private volatile boolean requestInProgress = false;
 
     private int deferredCursorCloseCount = 0;
+    /* the scheduler dropped the socket; the next request closes the statements */
+    private boolean statementsAbandoned = false;
     private static final int DEFERRED_CURSOR_CLOSE_MAX = 5;
 
     private long beginTime;
@@ -1910,8 +1912,35 @@ public abstract class UConnection {
             logException(e);
         }
         clearPooledUStatements();
+        statementsAbandoned = false;
         deferred_close_handle.clear();
         deferredCursorCloseCount = 0;
+    }
+
+    /* clientSocketClose() for the scheduler: it holds this lock, so it takes no statement lock */
+    private void abandonSocket() {
+        forgetStreamOpen();
+        needReconnection = true;
+        Socket socket = client;
+        client = null;
+        if (socket != null) {
+            try {
+                socket.setSoLinger(true, 0);
+                socket.close();
+            } catch (IOException e) {
+                logException(e);
+            }
+        }
+        deferred_close_handle.clear();
+        deferredCursorCloseCount = 0;
+        statementsAbandoned = true;
+    }
+
+    private void closeAbandonedStatements() {
+        if (statementsAbandoned) {
+            statementsAbandoned = false;
+            clearPooledUStatements();
+        }
     }
 
     private void failIfAborted() throws UJciException {
@@ -2234,6 +2263,10 @@ public abstract class UConnection {
     }
 
     synchronized void flushDeferredCursorClose() {
+        flushDeferredCursorClose(false);
+    }
+
+    private void flushDeferredCursorClose(boolean byScheduler) {
         if (deferredCursorCloseCount <= 0 || pooled_ustmts == null) {
             deferredCursorCloseCount = 0;
             return;
@@ -2263,22 +2296,36 @@ public abstract class UConnection {
                 }
             }
             if (any) {
-                send_recv_msg();
+                if (byScheduler) {
+                    /* bounded, and not through receive (), whose timeout closes the connection */
+                    outBuffer.sendData();
+                    new UInputBuffer(input, this, READ_TIMEOUT, READ_TIMEOUT);
+                } else {
+                    send_recv_msg();
+                }
             }
         } catch (UJciException e) {
             logException(e);
             /* a server error is a whole reply; any other error may leave part of
              * the reply on the socket, so drop the connection as UStream does */
             if (e.getJciError() != UErrorCode.ER_DBMS) {
-                clientSocketClose();
+                dropSocket(byScheduler);
             }
         } catch (IOException e) {
             logException(e);
-            clientSocketClose();
+            dropSocket(byScheduler);
         } finally {
             /* the marks are cleared whether the request succeeded or not; the
              * server frees what was not closed when the connection ends. */
             clearDeferredCursorClose();
+        }
+    }
+
+    private void dropSocket(boolean byScheduler) {
+        if (byScheduler) {
+            abandonSocket();
+        } else {
+            clientSocketClose();
         }
     }
 
@@ -2333,13 +2380,14 @@ public abstract class UConnection {
                 }
             }
             if (expired) {
-                flushDeferredCursorClose();
+                flushDeferredCursorClose(true);
             }
         }
     }
 
     protected void checkReconnect() throws IOException, UJciException {
         failIfAborted();
+        closeAbandonedStatements();
         if (dbInfo == null) {
             dbInfo = createDBInfo(dbname, user, passwd, url);
         }
