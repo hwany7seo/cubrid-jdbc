@@ -237,12 +237,10 @@ jobs:
           docker run --rm --init -v "$PWD/cubrid-jdbc:/src" -w /src --entrypoint bash "$IMAGE" -c '
             set -e
             git config --global --add safe.directory /src
-            mkdir -p output
-            cmake -DCUBRID_JDBC_SOURCE_DIR=/src -DCUBRID_JDBC_OUTPUT_DIR=/src/output -P cmake/gen_version.cmake
-            ant dist-cubrid'
-          version=$(cat cubrid-jdbc/output/VERSION-DIST)
+            ./gradlew jar --no-daemon'
           mkdir -p driver
-          cp "cubrid-jdbc/cubrid-jdbc-$version.jar" driver/
+          cp cubrid-jdbc/cubrid-jdbc-*.jar driver/
+          ls -l driver
 
       - uses: actions/upload-artifact@v4
         with:
