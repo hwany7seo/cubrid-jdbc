@@ -393,6 +393,7 @@ jobs:
           with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
               f.write(text + "\n")
           if not ok:
-              print("::error title=JDBC test::" + (f"{failed} of {total} tests failed, {executed} executed" if total else out[2]))
+              head = f"{failed} of {total} tests failed, {executed} executed" if total else out[2]
+              print("::error title=JDBC test::" + "%0A".join([head, *names[:100]]))
           sys.exit(0 if ok else 1)
           EOF
