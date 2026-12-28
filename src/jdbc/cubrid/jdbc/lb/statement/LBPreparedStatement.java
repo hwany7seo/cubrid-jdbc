@@ -693,12 +693,6 @@ public class LBPreparedStatement extends CUBRIDPreparedStatement {
         if (statementDelegate.isClosed()) {
             return;
         }
-        if (ownerConn.isStatementCached(sql)) {
-            // As in core: the cache hands this object out again, as if newly prepared.
-            batchedBinders.clear();
-            parameterBinder.clear();
-            return;
-        }
         try {
             phyPsProvider.closePrepStmts();
         } finally {

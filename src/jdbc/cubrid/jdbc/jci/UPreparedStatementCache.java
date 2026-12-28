@@ -30,41 +30,82 @@
 
 package cubrid.jdbc.jci;
 
+import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
-import java.util.Map.Entry;
 
-public class UPreparedStatementCache<K, V> extends LinkedHashMap<K, V> {
-    private static final long serialVersionUID = 1L;
-    protected int maxCacheSize;
+/**
+ * The statements of a connection that the application has closed, kept open on the CAS for the next
+ * prepare of the same SQL. A statement is either here or in use, never both: {@link #take} removes
+ * it and {@link #give} puts it back. The connection's lock guards it.
+ */
+public class UPreparedStatementCache {
+    private final int maxSize;
 
-    public UPreparedStatementCache(int maxCacheSize) {
-        super(maxCacheSize, 0.75F, true);
-        this.maxCacheSize = maxCacheSize;
+    /* the one closed longest ago first */
+    private final LinkedHashMap<String, UStatement> idle = new LinkedHashMap<String, UStatement>();
+
+    public UPreparedStatementCache(int maxSize) {
+        this.maxSize = maxSize;
     }
 
-    @Override
-    public V get(Object key) {
-        synchronized (this) {
-            return super.get(key);
+    /** An idle statement prepared with this SQL and these flags, or null if there is none. */
+    public UStatement take(String sql, byte prepareFlag) {
+        UStatement stmt = idle.remove(key(sql, prepareFlag));
+        if (stmt != null && !stmt.isReusable()) {
+            stmt.closeIdle();
+            return null;
+        }
+        return stmt;
+    }
+
+    /**
+     * Keeps a statement the application closed, and closes the one it takes the place of.
+     *
+     * @return false if the statement cannot be used again: the caller closes it
+     */
+    public boolean give(UStatement stmt) {
+        if (maxSize <= 0 || !stmt.clearForReuse()) {
+            return false;
+        }
+        String key = key(stmt.getQuery(), stmt.getPrepareFlag());
+        UStatement replaced = idle.remove(key);
+        if (replaced == null && idle.size() >= maxSize) {
+            Iterator<UStatement> eldest = idle.values().iterator();
+            replaced = eldest.next();
+            eldest.remove();
+        }
+        idle.put(key, stmt);
+        if (replaced != null) {
+            replaced.closeIdle();
+        }
+        return true;
+    }
+
+    /** Closes the statements whose handle went with the transaction that ended. */
+    public void removeUnusable() {
+        for (Iterator<UStatement> it = idle.values().iterator(); it.hasNext(); ) {
+            UStatement stmt = it.next();
+            if (!stmt.isReusable()) {
+                it.remove();
+                stmt.closeIdle();
+            }
         }
     }
 
-    @Override
-    public V put(K key, V value) {
-        synchronized (this) {
-            return super.put(key, value);
+    public void clear() {
+        ArrayList<UStatement> all = new ArrayList<UStatement>(idle.values());
+        idle.clear();
+        for (UStatement stmt : all) {
+            stmt.closeIdle();
         }
     }
 
-    @Override
-    public V remove(Object key) {
-        synchronized (this) {
-            return super.remove(key);
-        }
+    public int size() {
+        return idle.size();
     }
 
-    @Override
-    protected boolean removeEldestEntry(Entry<K, V> eldest) {
-        return (size() > this.maxCacheSize);
+    private static String key(String sql, byte prepareFlag) {
+        return prepareFlag + ":" + sql;
     }
 }

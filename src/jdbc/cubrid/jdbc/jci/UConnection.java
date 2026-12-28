@@ -53,6 +53,7 @@ import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.sql.SQLException;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.Vector;
 import java.util.logging.Level;
@@ -2196,6 +2197,20 @@ public abstract class UConnection {
 
     private byte[] createNullSession() {
         return new byte[SESSION_ID_SIZE];
+    }
+
+    /**
+     * Without statement pooling the CAS frees its statement handles at the end of a transaction:
+     * all of them at a rollback, all but the holdable ones at a commit.
+     *
+     * @param certain false if the CAS may have ended the transaction itself, or there was none
+     */
+    protected void transactionEnded(boolean commit, boolean certain) {
+        if (pooled_ustmts == null || brokerInfoStatementPooling()) return;
+
+        for (UStatement stmt : new ArrayList<UStatement>(pooled_ustmts)) {
+            if (!commit || !stmt.isPreparedHoldable()) stmt.handleMayBeFreed(certain);
+        }
     }
 
     private void clearPooledUStatements() {

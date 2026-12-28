@@ -140,6 +140,10 @@ public class UStatement implements AutoCloseable {
     private boolean isGeneratedKeys = false;
     private boolean streamRequested = false;
 
+    /* the end of a transaction may have freed, or did free, the handle: UConnection.transactionEnded () */
+    private boolean handleDoubtful = false;
+    private boolean handleFreed = false;
+
     public int result_cache_lifetime;
     private boolean result_cacheable = false;
     private UStmtCache stmt_cache;
@@ -208,22 +212,71 @@ public class UStatement implements AutoCloseable {
         maxFetchSize = 0;
         realFetched = false;
         isClosed = false;
+        handleDoubtful = handleFreed = false;
 
         if (commandTypeIs == CUBRIDCommandType.CUBRID_STMT_CALL_SP)
             columnNumber = parameterNumber + 1;
     }
 
-    public void initToReuse() throws UJciException {
-        commandTypeIs = firstStmtType;
-        isFetchCompleted = false;
-
-        currentFirstCursor = cursorPosition = totalTupleNumber = fetchedTupleNumber = 0;
+    /**
+     * Drops what the last use left, so that the next one finds a statement as newly prepared.
+     *
+     * @return false if it cannot be used again
+     */
+    synchronized boolean clearForReuse() {
+        /* The result sets of several results share the cursor of this statement. */
+        if (!isReusable() || (resultInfo != null && resultInfo.length > 1)) {
+            return false;
+        }
+        clearBatch();
+        clearBind();
+        batchParameter = null;
+        resultInfo = null;
+        stmt_cache_data = null;
+        isAutoCommit = false;
+        isGeneratedKeys = false;
+        streamRequested = false;
+        fetchDirection = 0;
+        fetchSize = DEFAULT_FETCH_SIZE;
         maxFetchSize = 0;
+        isFetchCompleted = false;
         realFetched = false;
-        isClosed = false;
-
-        if (commandTypeIs == CUBRIDCommandType.CUBRID_STMT_CALL_SP)
+        currentFirstCursor = cursorPosition = totalTupleNumber = fetchedTupleNumber = 0;
+        commandTypeIs = firstStmtType;
+        if (commandTypeIs == CUBRIDCommandType.CUBRID_STMT_CALL_SP) {
             columnNumber = parameterNumber + 1;
+        }
+        errorHandler = new UError(relatedConnection);
+        return true;
+    }
+
+    /* A reconnect closes the statements of the lost CAS. */
+    boolean isReusable() {
+        return !isClosed && !handleDoubtful && !handleFreed;
+    }
+
+    boolean isPreparedHoldable() {
+        return (prepare_flag & UConnection.PREPARE_HOLDABLE) != 0;
+    }
+
+    byte getPrepareFlag() {
+        return prepare_flag;
+    }
+
+    void handleMayBeFreed(boolean freed) {
+        handleDoubtful = true;
+        handleFreed |= freed;
+    }
+
+    /* Closes a statement nobody uses. The next PREPARE carries the close, which needs no request. */
+    synchronized void closeIdle() {
+        if (isClosed) {
+            return;
+        }
+        if (!handleFreed) {
+            relatedConnection.deferred_close_handle.add(serverHandler);
+        }
+        close(false);
     }
 
     UStatement(UConnection relatedC, CUBRIDOID oid, String attributeName[], UInputBuffer inBuffer)
@@ -732,6 +785,7 @@ public class UStatement implements AutoCloseable {
 
         try {
             if (close_srv_handle
+                    && !handleFreed
                     && (relatedConnection.getAutoCommit() == false
                             || relatedConnection.brokerInfoStatementPooling() == true
                             || ((prepare_flag & UConnection.PREPARE_HOLDABLE) != 0))) {

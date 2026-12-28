@@ -41,10 +41,6 @@ public final class StatementTestAccess {
         return statement.getSql();
     }
 
-    public static int boundParameters(final LBPreparedStatement statement) {
-        return statement.getParameterBinder().size();
-    }
-
     public static void setStatementProvider(
             final LBStatement statement, final LBStatement.PhysicalStmtProvider provider) {
         statement.setStatementProvider(provider);
