@@ -28,9 +28,11 @@ name: JDBC test
 #   Re-run all jobs       a push run takes the tip of develop again
 #
 # The test cases are private and the logs of this repository are public: CTP's output is never
-# printed or uploaded, and the test cases must not go into a cache or an artifact.
+# printed here, and neither it nor the test cases may go into a cache or an artifact. The output goes
+# to a branch of the private repository <owner>/cubrid-driver-ci-logs, see keep-logs.sh.
 #
 # Secret TC_DEPLOY_KEY: private half of a read-only deploy key of <owner>/cubrid-testcases-private.
+# Secret LOG_DEPLOY_KEY: private half of a deploy key of <owner>/cubrid-driver-ci-logs that may write.
 
 on:
   push:
@@ -64,6 +66,7 @@ defaults:
 
 env:
   TC_REPO: ${{ github.repository_owner }}/cubrid-testcases-private
+  LOG_REPO: ${{ github.repository_owner }}/cubrid-driver-ci-logs
   # From https://api.github.com/meta
   GITHUB_HOST_KEY: github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
 
@@ -83,6 +86,7 @@ jobs:
       tc_sha: ${{ steps.testcases.outputs.tc_sha }}
       build_image: ${{ steps.resolve.outputs.build_image }}
       test_image: ${{ steps.resolve.outputs.test_image }}
+      date: ${{ steps.resolve.outputs.date }}
     steps:
       - name: Read the engine commit of the previous run
         if: github.event_name == 'push' && github.run_attempt == 1
@@ -153,6 +157,7 @@ jobs:
             echo "testtools_sha=$testtools"
             echo "build_image=cubridci/cubridci@$build"
             echo "test_image=cubridci/cubridci@$test"
+            echo "date=$(date -u +%F)"
           } | tee -a "$GITHUB_OUTPUT"
 
       # Here rather than in the test job: a wrong branch or key should not cost an engine build.
@@ -264,6 +269,7 @@ jobs:
       TESTTOOLS_SHA: ${{ needs.gate.outputs.testtools_sha }}
       TC_BRANCH: ${{ needs.gate.outputs.tc_branch }}
       TC_SHA: ${{ needs.gate.outputs.tc_sha }}
+      LOG_BRANCH: ${{ github.event.repository.name }}/${{ needs.gate.outputs.date }}_${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Restore the engine
         uses: actions/cache/restore@v4
@@ -351,7 +357,7 @@ jobs:
           DRIVER_SHA: ${{ github.sha }}
         run: |
           python3 - <<'EOF'
-          import os, pathlib, re, sys
+          import os, pathlib, re, shutil, sys
           logs = pathlib.Path("home/cubrid-testtools/CTP/result/jdbc/current_runtime_logs")
           def read(path):
               path = pathlib.Path(path)
@@ -390,6 +396,21 @@ jobs:
               out += ["```", *names[:300], *([f"... and {len(names) - 300} more"] if len(names) > 300 else []), "```"]
           text = "\n".join(out)
           print(text)
+
+          # For the private repository: the output of each failed test, and everything.
+          kept = pathlib.Path("logs")
+          (kept / "full").mkdir(parents=True)
+          for path in ("ctp.log", logs / "run_case_details.log"):
+              if pathlib.Path(path).is_file():
+                  shutil.copy(path, kept / "full")
+          for part in re.split(r"^(?=\[TESTCASE\]: )", details, flags=re.M)[1:]:
+              nok_part = re.match(r"\[TESTCASE\]: \S*/src/(\S+)\.java => (\w+)\(\) => NOK\s*$", part, re.M)
+              if nok_part:
+                  path = kept / "failed" / f"{nok_part[1].replace('/', '.')}.{nok_part[2]}.log"
+                  path.parent.mkdir(exist_ok=True)
+                  path.write_text(part, "utf-8")
+          (kept / "README.md").write_text(text + "\n", "utf-8")
+
           with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
               f.write(text + "\n")
           if not ok:
@@ -397,3 +418,16 @@ jobs:
               print("::error title=JDBC test::" + "%0A".join([head, *names[:100]]))
           sys.exit(0 if ok else 1)
           EOF
+
+      - uses: actions/checkout@v4
+        if: ${{ !cancelled() }}
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+          path: ci
+
+      - name: Keep the logs in the private repository
+        if: ${{ !cancelled() }}
+        env:
+          LOG_DEPLOY_KEY: ${{ secrets.LOG_DEPLOY_KEY }}
+        run: ci/.github/scripts/keep-logs.sh logs last
