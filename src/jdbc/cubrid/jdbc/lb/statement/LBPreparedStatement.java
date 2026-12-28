@@ -690,7 +690,13 @@ public class LBPreparedStatement extends CUBRIDPreparedStatement {
 
     @Override
     public void close() throws SQLException {
-        if (statementDelegate.isClosed() || ownerConn.isStatementCached(sql)) {
+        if (statementDelegate.isClosed()) {
+            return;
+        }
+        if (ownerConn.isStatementCached(sql)) {
+            // As in core: the cache hands this object out again, as if newly prepared.
+            batchedBinders.clear();
+            parameterBinder.clear();
             return;
         }
         try {

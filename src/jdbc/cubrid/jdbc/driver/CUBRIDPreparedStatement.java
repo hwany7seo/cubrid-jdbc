@@ -982,12 +982,13 @@ public class CUBRIDPreparedStatement extends CUBRIDStatement implements Prepared
                 synchronized (this) {
                     setShardId(UShardInfo.SHARD_ID_INVALID);
 
-                    if (u_stmt != null) {
-                        String sql = "";
-                        sql = u_stmt.getQuery();
-                        if (con.prepStmtCache.get(sql) != null) {
-                            return;
+                    if (isCached()) {
+                        /* The cache hands this object out again, as if newly prepared. */
+                        synchronized (u_stmt) {
+                            u_stmt.clearBatch();
+                            u_stmt.clearBind();
                         }
+                        return;
                     }
 
                     if (is_closed) return;
@@ -1009,6 +1010,25 @@ public class CUBRIDPreparedStatement extends CUBRIDStatement implements Prepared
             }
         } catch (NullPointerException e) {
         }
+    }
+
+    /**
+     * The connection closes this at the end of a transaction when the broker does not pool
+     * statements. The application has not closed it, so a cached one, which stays open, keeps its
+     * batch and bound values.
+     */
+    void closeAtTransactionEnd() throws SQLException {
+        synchronized (this) {
+            if (isCached()) {
+                setShardId(UShardInfo.SHARD_ID_INVALID);
+                return;
+            }
+        }
+        close();
+    }
+
+    private boolean isCached() {
+        return u_stmt != null && con.prepStmtCache.get(u_stmt.getQuery()) != null;
     }
 
     public synchronized void clearBatch() throws SQLException {

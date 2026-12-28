@@ -908,7 +908,7 @@ public class CUBRIDConnection implements Connection {
             } else if (stmt instanceof CUBRIDPreparedStatement) {
                 statements.remove(i);
                 if (u_con.brokerInfoStatementPooling() == true) stmt.complete();
-                else stmt.close();
+                else ((CUBRIDPreparedStatement) stmt).closeAtTransactionEnd();
             } else stmt.complete();
         }
     }
@@ -926,7 +926,7 @@ public class CUBRIDConnection implements Connection {
 
                 statements.remove(i);
                 if (u_con.brokerInfoStatementPooling() == true) stmt.complete();
-                else stmt.close();
+                else ((CUBRIDPreparedStatement) stmt).closeAtTransactionEnd();
             } else stmt.complete();
         }
     }
