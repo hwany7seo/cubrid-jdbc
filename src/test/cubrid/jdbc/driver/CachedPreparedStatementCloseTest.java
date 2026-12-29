@@ -111,6 +111,39 @@ public final class CachedPreparedStatementCloseTest {
         assertTrue(stmt.isClosed());
     }
 
+    /** The cache dropped the statement while it was open and now holds another of the same SQL. */
+    @Test
+    public void closeClosesAStatementAnotherOneReplacedInTheCache() throws Exception {
+        CUBRIDConnection conn = newConnection();
+        CUBRIDPreparedStatement stmt = cachedStatement(conn);
+        CUBRIDPreparedStatement other = prepare(conn);
+        conn.prepStmtCache.put(SQL, other);
+        other.setInt(1, 1);
+        other.addBatch();
+
+        stmt.close();
+
+        assertTrue(stmt.isClosed());
+        assertFalse(other.isClosed());
+        assertTrue(other.u_stmt.hasBatch());
+    }
+
+    @Test
+    public void loadBalanceCloseClosesAStatementAnotherOneReplacedInTheCache() throws Exception {
+        CUBRIDConnection conn = LbTestAccess.newLoadBalanceConnection(LbTestSettings.defaults());
+        PreparedStatement stmt = conn.prepareStatement(SQL);
+        PreparedStatement other = conn.prepareStatement(SQL);
+        conn.prepStmtCache = new UPreparedStatementCache<String, PreparedStatement>(10);
+        conn.prepStmtCache.put(SQL, other);
+        other.setInt(1, 9);
+
+        stmt.close();
+
+        assertTrue(stmt.isClosed());
+        assertFalse(other.isClosed());
+        assertEquals(1, StatementTestAccess.boundParameters((LBPreparedStatement) other));
+    }
+
     @Test
     public void loadBalanceCloseDropsTheBatchAndTheBoundValues() throws Exception {
         CUBRIDConnection conn = LbTestAccess.newLoadBalanceConnection(LbTestSettings.defaults());
@@ -135,6 +168,13 @@ public final class CachedPreparedStatementCloseTest {
 
     private static CUBRIDPreparedStatement cachedStatement(CUBRIDConnection conn)
             throws SQLException {
+        CUBRIDPreparedStatement stmt = prepare(conn);
+        conn.prepStmtCache = new UPreparedStatementCache<String, PreparedStatement>(10);
+        conn.prepStmtCache.put(SQL, stmt);
+        return stmt;
+    }
+
+    private static CUBRIDPreparedStatement prepare(CUBRIDConnection conn) throws SQLException {
         /* The PREPARE reply for an INSERT with one parameter: no result cache, no columns. */
         ((StreamSocket) conn.u_con)
                 .replyNext(
@@ -145,9 +185,6 @@ public final class CachedPreparedStatementCloseTest {
                                 .put((byte) 0)
                                 .putInt(0)
                                 .array());
-        PreparedStatement stmt = conn.prepareStatement(SQL);
-        conn.prepStmtCache = new UPreparedStatementCache<String, PreparedStatement>(10);
-        conn.prepStmtCache.put(SQL, stmt);
-        return (CUBRIDPreparedStatement) stmt;
+        return (CUBRIDPreparedStatement) conn.prepareStatement(SQL);
     }
 }

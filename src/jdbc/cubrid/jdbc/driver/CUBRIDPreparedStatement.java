@@ -1027,8 +1027,9 @@ public class CUBRIDPreparedStatement extends CUBRIDStatement implements Prepared
         close();
     }
 
+    /* This statement, not another one of the same SQL that took its place in the cache. */
     private boolean isCached() {
-        return u_stmt != null && con.prepStmtCache.get(u_stmt.getQuery()) != null;
+        return u_stmt != null && con.prepStmtCache.get(u_stmt.getQuery()) == this;
     }
 
     public synchronized void clearBatch() throws SQLException {

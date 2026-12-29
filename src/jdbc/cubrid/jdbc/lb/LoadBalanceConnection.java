@@ -1607,9 +1607,9 @@ public class LoadBalanceConnection extends CUBRIDConnection {
         return true;
     }
 
-    /** Core's close leaves open a statement whose SQL its cache holds. */
-    public boolean isStatementCached(final String sql) {
-        return prepStmtCache != null && prepStmtCache.get(sql) != null;
+    /** Core's close leaves open the statement its cache holds, not another one of the same SQL. */
+    public boolean isStatementCached(final String sql, final PreparedStatement statement) {
+        return prepStmtCache != null && prepStmtCache.get(sql) == statement;
     }
 
     public PreparedStatement prepareStatement(String sql) throws SQLException {
