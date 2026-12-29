@@ -36,6 +36,7 @@ import java.util.Map.Entry;
 public class UPreparedStatementCache<K, V> extends LinkedHashMap<K, V> {
     private static final long serialVersionUID = 1L;
     protected int maxCacheSize;
+    private V evicted;
 
     public UPreparedStatementCache(int maxCacheSize) {
         super(maxCacheSize, 0.75F, true);
@@ -63,8 +64,27 @@ public class UPreparedStatementCache<K, V> extends LinkedHashMap<K, V> {
         }
     }
 
+    /**
+     * put(), giving back the value it pushed out to stay within the size.
+     *
+     * @return the value pushed out, for the caller to close, or null
+     */
+    public V putEvicting(K key, V value) {
+        synchronized (this) {
+            evicted = null;
+            super.put(key, value);
+            V out = evicted;
+            evicted = null;
+            return out;
+        }
+    }
+
     @Override
     protected boolean removeEldestEntry(Entry<K, V> eldest) {
-        return (size() > this.maxCacheSize);
+        if (size() > this.maxCacheSize) {
+            evicted = eldest.getValue();
+            return true;
+        }
+        return false;
     }
 }

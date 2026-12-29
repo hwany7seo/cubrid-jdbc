@@ -696,12 +696,20 @@ public class LBPreparedStatement extends CUBRIDPreparedStatement {
 
     @Override
     public void close() throws SQLException {
-        if (statementDelegate.isClosed() || ownerConn.isStatementCached(sql, this)) {
-            // As in core: the connection closes its statements with this, and the cache hands
-            // this one out again.
+        if (statementDelegate.isClosed()) {
             return;
         }
         closeNow();
+    }
+
+    /** For the statement the cache dropped: closed here, or by the last prepare to close it. */
+    public void closeIfUnused() throws SQLException {
+        synchronized (this) {
+            if (users > 0) {
+                return;
+            }
+        }
+        close();
     }
 
     /** As in core: the statement cache gives this statement to one more prepare of its SQL. */

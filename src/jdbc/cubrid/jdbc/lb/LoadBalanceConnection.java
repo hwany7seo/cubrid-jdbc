@@ -1444,7 +1444,7 @@ public class LoadBalanceConnection extends CUBRIDConnection {
         closeOpenStatements();
         releasePreparedStatements();
         if (prepStmtCache != null) {
-            prepStmtCache.clear(); // after the statements, as core: a cached one stayed open
+            prepStmtCache.clear();
         }
         ownedLegs.clear();
         if (metaData != null) {
@@ -1582,7 +1582,10 @@ public class LoadBalanceConnection extends CUBRIDConnection {
         ps.prepareEagerly();
         trackStatement(ps);
         if (cacheable(sql)) {
-            prepStmtCache.put(sql, ps);
+            final PreparedStatement evicted = prepStmtCache.putEvicting(sql, ps);
+            if (evicted != null) {
+                ((LBPreparedStatement) evicted).closeIfUnused();
+            }
             return new CUBRIDCachedPreparedStatement(this, ps);
         }
 
@@ -1594,7 +1597,11 @@ public class LoadBalanceConnection extends CUBRIDConnection {
      * gets that statement, whatever the other arguments, behind an object of its own to close.
      */
     private PreparedStatement fromStatementCache(final String sql) throws SQLException {
-        final PreparedStatement cached = cacheable(sql) ? prepStmtCache.get(sql) : null;
+        PreparedStatement cached = cacheable(sql) ? prepStmtCache.get(sql) : null;
+        if (cached != null && cached.isClosed()) {
+            prepStmtCache.remove(sql);
+            cached = null;
+        }
         return cached == null
                 ? null
                 : new CUBRIDCachedPreparedStatement(this, (CUBRIDPreparedStatement) cached);

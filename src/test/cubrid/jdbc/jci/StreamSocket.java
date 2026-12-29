@@ -319,6 +319,16 @@ public final class StreamSocket extends UConnection {
         return true;
     }
 
+    /** As a broker with STATEMENT_POOLING=ON: the CAS keeps the statement handles. */
+    public void poolStatements() {
+        brokerInfo[BROKER_INFO_STATEMENT_POOLING] = 1;
+    }
+
+    /** As a broker of a CAS that keeps holdable results, and their statements, over a commit. */
+    public void holdResults() {
+        brokerInfo[BROKER_INFO_FUNCTION_FLAG] |= CAS_SUPPORT_HOLDABLE_RESULT;
+    }
+
     /** As usePreparedStmtCache=true with this preparedStmtCacheSize; set before the connection. */
     public void cacheStatements(final int size) {
         statementCacheSize = size;

@@ -941,7 +941,7 @@ public class CUBRIDStatement implements Statement {
                         CUBRIDJDBCErrorCode.invalid_query_type_for_executeInsert, null);
             default:
                 UError cpErr = new UError(error);
-                con.autoRollback();
+                con.autoRollback(cpErr);
                 throw con.createCUBRIDException(cpErr);
         }
 
@@ -1140,7 +1140,7 @@ public class CUBRIDStatement implements Statement {
                 break;
             default:
                 UError cpErr = new UError(error);
-                con.autoRollback();
+                con.autoRollback(cpErr);
                 throw con.createCUBRIDException(cpErr);
         }
     }

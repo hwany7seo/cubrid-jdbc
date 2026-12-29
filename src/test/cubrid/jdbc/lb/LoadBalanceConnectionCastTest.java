@@ -270,6 +270,9 @@ public final class LoadBalanceConnectionCastTest {
      * a Blob or Clob read through it. The first touches {@code u_con} only through {@code
      * createCUBRIDException}, which skips the logging when {@code u_con} is null; the second skips
      * a null {@code u_con} too and asks {@code getAutoCommit}, which this class overrides.
+     *
+     * <p>{@code autoRollback(UError)} is called by a core statement on the connection that made it,
+     * a leg here, and ends in {@code autoRollback()}, which this class refuses.
      */
     @Test
     public void packagePrivateMembersAreTheKnownUnreachableSet() {
@@ -291,7 +294,7 @@ public final class LoadBalanceConnectionCastTest {
         assertEquals(
                 "a new package-private member of CUBRIDConnection cannot be overridden here;"
                         + " confirm nothing hands a LoadBalanceConnection to a caller of it",
-                "[canReadLobAgain(SQLException), closeConnection(),"
+                "[autoRollback(UError), canReadLobAgain(SQLException), closeConnection(),"
                         + " createCUBRIDException(UError),"
                         + " createCUBRIDException(int, String, Throwable),"
                         + " createCUBRIDException(int, Throwable), getStreamSessionCount(),"

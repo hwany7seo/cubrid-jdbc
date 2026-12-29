@@ -277,6 +277,7 @@ public final class CachedPreparedStatementCloseTest {
     @Test
     public void closeEndsTheExecutionOfItsPrepare() throws Exception {
         CUBRIDConnection conn = newConnection();
+        socket(conn).poolStatements();
         PreparedStatement leftOpen = prepareSelect(conn);
         PreparedStatement stmt = conn.prepareStatement(SELECT);
         stmt.setInt(1, 7);
@@ -290,6 +291,25 @@ public final class CachedPreparedStatementCloseTest {
         assertEquals(commits + 1, socket(conn).commits());
         assertFalse(leftOpen.isClosed());
         assertFalse(cachedSelect(conn).isClosed());
+    }
+
+    /** The CAS frees the handle at the commit close() makes, as at any other commit. */
+    @Test
+    public void withoutStatementPoolingTheCommitOfCloseTakesTheStatementOutOfTheCache()
+            throws Exception {
+        CUBRIDConnection conn = newConnection();
+        PreparedStatement stmt = prepareSelect(conn);
+        stmt.setInt(1, 7);
+        socket(conn).replyNext(executedSelectWithNoRow());
+        ResultSet rs = stmt.executeQuery();
+        CUBRIDPreparedStatement cached = cachedSelect(conn);
+
+        stmt.close();
+
+        assertTrue(rs.isClosed());
+        assertTrue(cached.isClosed());
+        assertFalse(conn.prepStmtCache.containsKey(SELECT));
+        assertFalse(prepareSelect(conn).isClosed());
     }
 
     /** A result set closed before its statement ended the execution: close() does not again. */
@@ -380,11 +400,16 @@ public final class CachedPreparedStatementCloseTest {
         assertTrue(StreamSocket.canExpire(entry));
     }
 
-    /** The broker of this socket does not pool statements, so a rollback closes them. */
+    /**
+     * The broker of this socket does not pool statements, so a rollback closes them. A cached one
+     * the application has open leaves the cache and stays as it was until the application closes
+     * it.
+     */
     @Test
     public void rollbackKeepsTheBatchOfAStatementStillOpen() throws Exception {
         CUBRIDConnection conn = newConnection();
         PreparedStatement stmt = prepare(conn);
+        CUBRIDPreparedStatement cached = cached(conn);
         stmt.setInt(1, 1);
         stmt.addBatch();
         stmt.setInt(1, 2);
@@ -392,18 +417,17 @@ public final class CachedPreparedStatementCloseTest {
         conn.rollback();
 
         assertFalse(stmt.isClosed());
-        assertTrue(cached(conn).u_stmt.hasBatch());
+        assertTrue(cached.u_stmt.hasBatch());
         stmt.addBatch();
 
         stmt.close();
-        assertFalse(cached(conn).u_stmt.hasBatch());
+        assertTrue(cached.isClosed());
     }
 
     @Test
     public void rollbackStillClosesAStatementThatIsNotCached() throws Exception {
-        CUBRIDConnection conn = newConnection();
+        CUBRIDConnection conn = newConnectionWithoutCache();
         PreparedStatement stmt = prepare(conn);
-        conn.prepStmtCache.clear();
 
         conn.rollback();
 
@@ -415,6 +439,7 @@ public final class CachedPreparedStatementCloseTest {
     public void commitKeepsTheBatchOfAStatementStillOpen() throws Exception {
         CUBRIDConnection conn = newConnection();
         PreparedStatement stmt = prepareClosingCursorsAtCommit(conn);
+        CUBRIDPreparedStatement cached = cached(conn);
         stmt.setInt(1, 1);
         stmt.addBatch();
         stmt.setInt(1, 2);
@@ -422,15 +447,14 @@ public final class CachedPreparedStatementCloseTest {
         conn.commit();
 
         assertFalse(stmt.isClosed());
-        assertTrue(cached(conn).u_stmt.hasBatch());
+        assertTrue(cached.u_stmt.hasBatch());
         stmt.addBatch();
     }
 
     @Test
     public void commitStillClosesAStatementThatIsNotCached() throws Exception {
-        CUBRIDConnection conn = newConnection();
+        CUBRIDConnection conn = newConnectionWithoutCache();
         PreparedStatement stmt = prepareClosingCursorsAtCommit(conn);
-        conn.prepStmtCache.clear();
 
         conn.commit();
 
@@ -609,6 +633,11 @@ public final class CachedPreparedStatementCloseTest {
     private static CUBRIDConnection newConnection() throws Exception {
         StreamSocket socket = new StreamSocket(UConnection.PROTOCOL_V13, 0);
         socket.cacheStatements(10);
+        return new CUBRIDConnection(socket, "jdbc:cubrid:stream", "dba");
+    }
+
+    private static CUBRIDConnection newConnectionWithoutCache() throws Exception {
+        StreamSocket socket = new StreamSocket(UConnection.PROTOCOL_V13, 0);
         return new CUBRIDConnection(socket, "jdbc:cubrid:stream", "dba");
     }
 
