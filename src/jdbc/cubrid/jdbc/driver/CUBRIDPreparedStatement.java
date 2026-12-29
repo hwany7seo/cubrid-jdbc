@@ -1041,14 +1041,18 @@ public class CUBRIDPreparedStatement extends CUBRIDStatement implements Prepared
 
     /**
      * The connection closes this at the end of a transaction when the broker does not pool
-     * statements. The application has not closed it, so a cached one, which stays open, keeps its
-     * batch and bound values.
+     * statements. A cached one the application has open stays open, with its batch and bound
+     * values. A cached one nobody has open leaves the cache and is closed.
      */
     void closeAtTransactionEnd() throws SQLException {
         synchronized (this) {
             if (isCached()) {
-                setShardId(UShardInfo.SHARD_ID_INVALID);
-                return;
+                if (users > 0) {
+                    setShardId(UShardInfo.SHARD_ID_INVALID);
+                    return;
+                }
+                /* Nobody has it open, and the CAS freed its handle: the next prepare asks again. */
+                con.prepStmtCache.remove(u_stmt.getQuery());
             }
         }
         closeNow();

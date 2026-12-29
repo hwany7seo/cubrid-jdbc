@@ -32,6 +32,7 @@ package cubrid.jdbc.driver;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
@@ -158,6 +159,30 @@ public final class PreparedStatementCacheTest {
 
         assertTrue(closedHandle.isClosed());
         assertTrue(sharedHandle.isClosed());
+    }
+
+    /** The broker of this socket does not pool statements: a rollback frees their handles. */
+    @Test
+    public void aRollbackClosesACachedStatementNobodyUses() throws Exception {
+        CUBRIDPreparedStatement stmt = prepare(SQL);
+        UStatement handle = stmt.u_stmt;
+        stmt.close();
+
+        conn.rollback();
+
+        assertTrue(stmt.isClosed());
+        assertTrue(handle.isClosed());
+        assertNotSame(stmt, prepare(SQL));
+    }
+
+    @Test
+    public void aRollbackKeepsACachedStatementInUse() throws Exception {
+        CUBRIDPreparedStatement stmt = prepare(SQL);
+
+        conn.rollback();
+
+        assertFalse(stmt.isClosed());
+        assertSame(stmt, conn.prepareStatement(SQL));
     }
 
     @Test
