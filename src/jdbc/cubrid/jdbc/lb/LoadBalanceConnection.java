@@ -1442,7 +1442,7 @@ public class LoadBalanceConnection extends CUBRIDConnection {
         closeOpenStatements();
         releasePreparedStatements();
         if (prepStmtCache != null) {
-            prepStmtCache.clear(); // after the statements, as core: a cached one stayed open
+            prepStmtCache.clear();
         }
         ownedLegs.clear();
         if (metaData != null) {
@@ -1489,7 +1489,10 @@ public class LoadBalanceConnection extends CUBRIDConnection {
         for (int i = snapshot.size() - 1; i >= 0; i--) {
             try {
                 Statement stmt = snapshot.get(i);
-                if (!stmt.isClosed()) {
+                if (stmt instanceof LBPreparedStatement) {
+                    // As core: also a cached one, and one another prepare of its SQL still uses.
+                    ((LBPreparedStatement) stmt).closeNow();
+                } else if (!stmt.isClosed()) {
                     stmt.close();
                 }
             } catch (SQLException ignored) {
@@ -1580,7 +1583,10 @@ public class LoadBalanceConnection extends CUBRIDConnection {
         ps.prepareEagerly();
         trackStatement(ps);
         if (cacheable(sql)) {
-            prepStmtCache.put(sql, ps);
+            final PreparedStatement evicted = prepStmtCache.putEvicting(sql, ps);
+            if (evicted != null) {
+                ((LBPreparedStatement) evicted).closeIfUnused();
+            }
         }
 
         return ps;
@@ -1591,7 +1597,11 @@ public class LoadBalanceConnection extends CUBRIDConnection {
      * gets that statement back, whatever the other arguments.
      */
     private PreparedStatement fromStatementCache(final String sql) throws SQLException {
-        return cacheable(sql) ? prepStmtCache.get(sql) : null;
+        final PreparedStatement cached = cacheable(sql) ? prepStmtCache.get(sql) : null;
+        if (cached != null) {
+            ((LBPreparedStatement) cached).addUser();
+        }
+        return cached;
     }
 
     private boolean cacheable(final String sql) throws SQLException {

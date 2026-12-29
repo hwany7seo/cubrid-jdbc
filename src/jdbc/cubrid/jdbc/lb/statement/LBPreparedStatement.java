@@ -103,6 +103,9 @@ public class LBPreparedStatement extends CUBRIDPreparedStatement {
     private final List<ParameterBinder> batchedBinders = new ArrayList<ParameterBinder>();
     private PhysicalPsProvider phyPsProvider = new UnsupportedPsProvider();
     private final SqlCaches sqlCaches;
+    // As core: the prepares of this statement that have not closed it. The statement cache gives
+    // the one object to every prepare of its SQL.
+    private int users = 1;
 
     public LBPreparedStatement(LoadBalanceConnection lbConnection, String sql) throws SQLException {
         this(lbConnection, sql, new LBStatement(lbConnection));
@@ -693,11 +696,46 @@ public class LBPreparedStatement extends CUBRIDPreparedStatement {
         if (statementDelegate.isClosed()) {
             return;
         }
+        synchronized (this) {
+            if (users > 0) {
+                users--;
+            }
+            if (users > 0) {
+                // Another prepare of this SQL got this object and has not closed it.
+                return;
+            }
+        }
         if (ownerConn.isStatementCached(sql, this)) {
             // As in core: the cache hands this object out again, as if newly prepared.
             batchedBinders.clear();
             parameterBinder.clear();
             return;
+        }
+        closeNow();
+    }
+
+    /** The statement cache gives this statement to one more prepare of its SQL. */
+    public synchronized void addUser() {
+        users++;
+    }
+
+    /** For the statement the cache dropped: closed here, or by the close() of its last user. */
+    public void closeIfUnused() throws SQLException {
+        synchronized (this) {
+            if (users > 0) {
+                return;
+            }
+        }
+        closeNow();
+    }
+
+    /** Closes the statement whoever uses it: its connection closes. */
+    public void closeNow() throws SQLException {
+        if (statementDelegate.isClosed()) {
+            return;
+        }
+        synchronized (this) {
+            users = 0;
         }
         try {
             phyPsProvider.closePrepStmts();

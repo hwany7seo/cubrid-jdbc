@@ -935,7 +935,10 @@ public class CUBRIDConnection implements Connection {
         Object stmts[] = statements.toArray();
         for (int i = 0; i < stmts.length; i++) {
             CUBRIDStatement stmt = (CUBRIDStatement) stmts[i];
-            stmt.close();
+            if (stmt instanceof CUBRIDPreparedStatement) {
+                /* also a cached one: the CAS of a pooled connection would keep its handle */
+                ((CUBRIDPreparedStatement) stmt).closeNow();
+            } else stmt.close();
         }
         statements.clear();
     }
@@ -1042,6 +1045,7 @@ public class CUBRIDConnection implements Connection {
         if (u_con.isPrepStmtCache(sql)) {
             pstmtCache = prepStmtCache.get(sql);
             if (pstmtCache != null) {
+                ((CUBRIDPreparedStatement) pstmtCache).addUser();
                 return pstmtCache;
             }
         }
@@ -1058,7 +1062,10 @@ public class CUBRIDConnection implements Connection {
         addStatement(pstmt);
 
         if (u_con.isPrepStmtCache(sql)) {
-            prepStmtCache.put(sql, pstmt);
+            PreparedStatement evicted = prepStmtCache.putEvicting(sql, pstmt);
+            if (evicted != null) {
+                ((CUBRIDPreparedStatement) evicted).closeIfUnused();
+            }
         }
         return pstmt;
     }
