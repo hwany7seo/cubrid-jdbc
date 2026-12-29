@@ -1042,7 +1042,8 @@ public class CUBRIDConnection implements Connection {
         if (u_con.isPrepStmtCache(sql)) {
             pstmtCache = prepStmtCache.get(sql);
             if (pstmtCache != null) {
-                return pstmtCache;
+                return new CUBRIDCachedPreparedStatement(
+                        this, (CUBRIDPreparedStatement) pstmtCache);
             }
         }
 
@@ -1059,6 +1060,8 @@ public class CUBRIDConnection implements Connection {
 
         if (u_con.isPrepStmtCache(sql)) {
             prepStmtCache.put(sql, pstmt);
+            /* Each prepare of this SQL closes an object of its own, not the cached statement. */
+            return new CUBRIDCachedPreparedStatement(this, (CUBRIDPreparedStatement) pstmt);
         }
         return pstmt;
     }

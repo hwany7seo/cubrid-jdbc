@@ -40,6 +40,9 @@ public class UStatementCacheData {
     UResultInfo[] resultInfo;
     long srvCacheTime;
 
+    /* The entry of the result cache this execution uses, whatever the statement binds later. */
+    UResCache resCache;
+
     List<UResultTuple[]> tuples;
     List<Integer> fetched;
     List<Integer> first;

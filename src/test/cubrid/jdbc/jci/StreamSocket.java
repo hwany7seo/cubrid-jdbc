@@ -57,6 +57,10 @@ public final class StreamSocket extends UConnection {
 
     private int rollbacks;
 
+    private int statementCacheSize;
+
+    private UUrlCache urlCache;
+
     private boolean autoCommit = true;
 
     private IOException reconnectFailure;
@@ -315,9 +319,33 @@ public final class StreamSocket extends UConnection {
         return true;
     }
 
+    /** As usePreparedStmtCache=true with this preparedStmtCacheSize; set before the connection. */
+    public void cacheStatements(final int size) {
+        statementCacheSize = size;
+    }
+
     @Override
     public int getPrepStmtCacheSize() {
-        return 0;
+        return statementCacheSize;
+    }
+
+    @Override
+    public boolean isPrepStmtCache(final String sql) {
+        return statementCacheSize > 0;
+    }
+
+    /** The result cache of this socket alone, not the one its URL shares. */
+    @Override
+    UUrlCache getUrlCache() {
+        if (urlCache == null) {
+            urlCache = new UUrlCache();
+        }
+        return urlCache;
+    }
+
+    /** Whether the cache worker may drop this entry of the result cache: no result uses it. */
+    public static boolean canExpire(final UResCache entry) {
+        return entry.isExpired(Long.MAX_VALUE);
     }
 
     public void endTransaction(final boolean commit) {

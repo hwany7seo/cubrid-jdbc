@@ -30,10 +30,12 @@
 
 package cubrid.jdbc.lb;
 
+import cubrid.jdbc.driver.CUBRIDCachedPreparedStatement;
 import cubrid.jdbc.driver.CUBRIDConnection;
 import cubrid.jdbc.driver.CUBRIDConnectionKey;
 import cubrid.jdbc.driver.CUBRIDDriver;
 import cubrid.jdbc.driver.CUBRIDOutResultSet;
+import cubrid.jdbc.driver.CUBRIDPreparedStatement;
 import cubrid.jdbc.driver.CUBRIDShardMetaData;
 import cubrid.jdbc.driver.CUBRIDStatement;
 import cubrid.jdbc.jci.UConnection;
@@ -1581,6 +1583,7 @@ public class LoadBalanceConnection extends CUBRIDConnection {
         trackStatement(ps);
         if (cacheable(sql)) {
             prepStmtCache.put(sql, ps);
+            return new CUBRIDCachedPreparedStatement(this, ps);
         }
 
         return ps;
@@ -1588,10 +1591,13 @@ public class LoadBalanceConnection extends CUBRIDConnection {
 
     /**
      * Core's prepared-statement cache ({@code usePreparedStmtCache}): a prepare of SQL it holds
-     * gets that statement back, whatever the other arguments.
+     * gets that statement, whatever the other arguments, behind an object of its own to close.
      */
     private PreparedStatement fromStatementCache(final String sql) throws SQLException {
-        return cacheable(sql) ? prepStmtCache.get(sql) : null;
+        final PreparedStatement cached = cacheable(sql) ? prepStmtCache.get(sql) : null;
+        return cached == null
+                ? null
+                : new CUBRIDCachedPreparedStatement(this, (CUBRIDPreparedStatement) cached);
     }
 
     private boolean cacheable(final String sql) throws SQLException {
@@ -1607,9 +1613,9 @@ public class LoadBalanceConnection extends CUBRIDConnection {
         return true;
     }
 
-    /** Core's close leaves open a statement whose SQL its cache holds. */
-    public boolean isStatementCached(final String sql) {
-        return prepStmtCache != null && prepStmtCache.get(sql) != null;
+    /** Core's close leaves open the statement its cache holds, not another one of the same SQL. */
+    public boolean isStatementCached(final String sql, final PreparedStatement statement) {
+        return prepStmtCache != null && prepStmtCache.get(sql) == statement;
     }
 
     public PreparedStatement prepareStatement(String sql) throws SQLException {

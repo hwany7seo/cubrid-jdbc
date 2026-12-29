@@ -103,6 +103,8 @@ public class LBPreparedStatement extends CUBRIDPreparedStatement {
     private final List<ParameterBinder> batchedBinders = new ArrayList<ParameterBinder>();
     private PhysicalPsProvider phyPsProvider = new UnsupportedPsProvider();
     private final SqlCaches sqlCaches;
+    // The prepares the statement cache gave this statement to and that have not closed it.
+    private int users;
 
     public LBPreparedStatement(LoadBalanceConnection lbConnection, String sql) throws SQLException {
         this(lbConnection, sql, new LBStatement(lbConnection));
@@ -690,9 +692,46 @@ public class LBPreparedStatement extends CUBRIDPreparedStatement {
 
     @Override
     public void close() throws SQLException {
-        if (statementDelegate.isClosed() || ownerConn.isStatementCached(sql)) {
+        if (statementDelegate.isClosed() || ownerConn.isStatementCached(sql, this)) {
+            // As in core: the connection closes its statements with this, and the cache hands
+            // this one out again.
             return;
         }
+        closeNow();
+    }
+
+    /** As in core: the statement cache gives this statement to one more prepare of its SQL. */
+    @Override
+    protected synchronized void addUser() {
+        users++;
+    }
+
+    /**
+     * As in core: the last prepare to close this statement leaves it as if newly prepared, or
+     * closes the statement the cache holds no more.
+     */
+    @Override
+    protected void release() throws SQLException {
+        synchronized (this) {
+            if (users > 0) {
+                users--;
+            }
+            if (users > 0) {
+                return;
+            }
+        }
+        if (statementDelegate.isClosed()) {
+            return;
+        }
+        if (ownerConn.isStatementCached(sql, this)) {
+            batchedBinders.clear();
+            parameterBinder.clear();
+            return;
+        }
+        closeNow();
+    }
+
+    private void closeNow() throws SQLException {
         try {
             phyPsProvider.closePrepStmts();
         } finally {

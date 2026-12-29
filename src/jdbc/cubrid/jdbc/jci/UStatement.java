@@ -2480,7 +2480,8 @@ public class UStatement implements AutoCloseable {
 
     public void closeResult() {
         if (stmt_cache_data != null) {
-            getResCache().setExpire();
+            /* Not getResCache(): the values bound now are not those of the execution. */
+            stmt_cache_data.resCache.setExpire();
             for (int n = stmt_cache_data.tuples.size(); n > 0; n--) {
                 if (tuples == stmt_cache_data.tuples.get(n - 1)) {
                     /* do not remove tuples is cached
