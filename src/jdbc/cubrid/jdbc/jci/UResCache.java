@@ -47,7 +47,9 @@ public class UResCache {
     public UStatementCacheData getCacheData() {
         inUse = true;
 
-        return (new UStatementCacheData(cache_data));
+        UStatementCacheData data = new UStatementCacheData(cache_data);
+        data.resCache = this;
+        return data;
     }
 
     public long getCacheTime() {
