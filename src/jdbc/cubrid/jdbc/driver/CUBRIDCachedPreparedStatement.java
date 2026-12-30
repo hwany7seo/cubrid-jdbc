@@ -93,9 +93,19 @@ public class CUBRIDCachedPreparedStatement extends CUBRIDPreparedStatement {
         return is_closed || cached.isClosed();
     }
 
+    /* For a call that can leave something in the cached statement, or takes its result. */
     private CUBRIDPreparedStatement open() throws SQLException {
         checkIsOpen();
         cached.usedBy(this);
+        return cached;
+    }
+
+    /*
+     * For a call that only reads: it leaves nothing for the close() of this prepare to clear, so
+     * it does not make this prepare the one that used the cached statement last.
+     */
+    private CUBRIDPreparedStatement read() throws SQLException {
+        checkIsOpen();
         return cached;
     }
 
@@ -124,7 +134,7 @@ public class CUBRIDCachedPreparedStatement extends CUBRIDPreparedStatement {
 
     @Override
     public boolean isWrapperFor(Class<?> iface) throws SQLException {
-        return iface.isInstance(this) || open().isWrapperFor(iface);
+        return iface.isInstance(this) || read().isWrapperFor(iface);
     }
 
     @Override
@@ -133,7 +143,7 @@ public class CUBRIDCachedPreparedStatement extends CUBRIDPreparedStatement {
             checkIsOpen();
             return iface.cast(this);
         }
-        return open().unwrap(iface);
+        return read().unwrap(iface);
     }
 
     @Override
@@ -148,7 +158,7 @@ public class CUBRIDCachedPreparedStatement extends CUBRIDPreparedStatement {
 
     @Override
     public int getMaxFieldSize() throws SQLException {
-        return open().getMaxFieldSize();
+        return read().getMaxFieldSize();
     }
 
     @Override
@@ -158,7 +168,7 @@ public class CUBRIDCachedPreparedStatement extends CUBRIDPreparedStatement {
 
     @Override
     public int getMaxRows() throws SQLException {
-        return open().getMaxRows();
+        return read().getMaxRows();
     }
 
     @Override
@@ -173,7 +183,7 @@ public class CUBRIDCachedPreparedStatement extends CUBRIDPreparedStatement {
 
     @Override
     public int getQueryTimeout() throws SQLException {
-        return open().getQueryTimeout();
+        return read().getQueryTimeout();
     }
 
     @Override
@@ -188,7 +198,7 @@ public class CUBRIDCachedPreparedStatement extends CUBRIDPreparedStatement {
 
     @Override
     public SQLWarning getWarnings() throws SQLException {
-        return open().getWarnings();
+        return read().getWarnings();
     }
 
     @Override
@@ -208,7 +218,7 @@ public class CUBRIDCachedPreparedStatement extends CUBRIDPreparedStatement {
 
     @Override
     public int getUpdateCount() throws SQLException {
-        return open().getUpdateCount();
+        return read().getUpdateCount();
     }
 
     @Override
@@ -223,7 +233,7 @@ public class CUBRIDCachedPreparedStatement extends CUBRIDPreparedStatement {
 
     @Override
     public int getFetchDirection() throws SQLException {
-        return open().getFetchDirection();
+        return read().getFetchDirection();
     }
 
     @Override
@@ -233,17 +243,17 @@ public class CUBRIDCachedPreparedStatement extends CUBRIDPreparedStatement {
 
     @Override
     public int getFetchSize() throws SQLException {
-        return open().getFetchSize();
+        return read().getFetchSize();
     }
 
     @Override
     public int getResultSetConcurrency() throws SQLException {
-        return open().getResultSetConcurrency();
+        return read().getResultSetConcurrency();
     }
 
     @Override
     public int getResultSetType() throws SQLException {
-        return open().getResultSetType();
+        return read().getResultSetType();
     }
 
     @Override
@@ -268,7 +278,7 @@ public class CUBRIDCachedPreparedStatement extends CUBRIDPreparedStatement {
 
     @Override
     public Connection getConnection() throws SQLException {
-        return open().getConnection();
+        return read().getConnection();
     }
 
     @Override
@@ -308,7 +318,7 @@ public class CUBRIDCachedPreparedStatement extends CUBRIDPreparedStatement {
 
     @Override
     public int getResultSetHoldability() throws SQLException {
-        return open().getResultSetHoldability();
+        return read().getResultSetHoldability();
     }
 
     @Override
@@ -333,19 +343,23 @@ public class CUBRIDCachedPreparedStatement extends CUBRIDPreparedStatement {
 
     @Override
     public void setQueryInfo(boolean value) {
+        /* Cannot throw: as on a closed statement that is not cached, the call changes nothing. */
+        if (is_closed) return;
         cached.usedBy(this);
         cached.setQueryInfo(value);
     }
 
     @Override
     public void setOnlyQueryPlan(boolean value) {
+        /* Cannot throw: as on a closed statement that is not cached, the call changes nothing. */
+        if (is_closed) return;
         cached.usedBy(this);
         cached.setOnlyQueryPlan(value);
     }
 
     @Override
     public boolean isPoolable() throws SQLException {
-        return open().isPoolable();
+        return read().isPoolable();
     }
 
     @Override
@@ -360,7 +374,7 @@ public class CUBRIDCachedPreparedStatement extends CUBRIDPreparedStatement {
 
     @Override
     public boolean isCloseOnCompletion() throws SQLException {
-        return open().isCloseOnCompletion();
+        return read().isCloseOnCompletion();
     }
 
     @Override
@@ -554,7 +568,7 @@ public class CUBRIDCachedPreparedStatement extends CUBRIDPreparedStatement {
 
     @Override
     public ResultSetMetaData getMetaData() throws SQLException {
-        return open().getMetaData();
+        return read().getMetaData();
     }
 
     @Override
@@ -585,7 +599,7 @@ public class CUBRIDCachedPreparedStatement extends CUBRIDPreparedStatement {
 
     @Override
     public ParameterMetaData getParameterMetaData() throws SQLException {
-        return open().getParameterMetaData();
+        return read().getParameterMetaData();
     }
 
     @Override

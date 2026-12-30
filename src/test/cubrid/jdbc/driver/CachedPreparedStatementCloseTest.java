@@ -45,14 +45,19 @@ import cubrid.jdbc.jci.UPreparedStatementCache;
 import cubrid.jdbc.jci.UResCache;
 import cubrid.jdbc.lb.LbTestAccess;
 import cubrid.jdbc.lb.LbTestSettings;
+import cubrid.jdbc.lb.route.Router.RouteTarget;
+import cubrid.jdbc.lb.statement.FakePhysicalPreparedStatement;
 import cubrid.jdbc.lb.statement.LBPreparedStatement;
 import cubrid.jdbc.lb.statement.StatementTestAccess;
+import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.util.ArrayList;
 import java.util.List;
 import org.junit.Test;
@@ -196,6 +201,76 @@ public final class CachedPreparedStatementCloseTest {
         third.close();
         assertFalse(cached(conn).u_stmt.hasBatch());
         assertFalse(second.isClosed());
+    }
+
+    /** A prepare that only read the statement left nothing in it: its close() clears nothing. */
+    @Test
+    public void aPrepareThatOnlyReadTheStatementLeavesItAsItIs() throws Exception {
+        CUBRIDConnection conn = newConnection();
+        PreparedStatement first = prepare(conn);
+        first.setInt(1, 1);
+        first.addBatch();
+        first.setMaxRows(1);
+
+        PreparedStatement reader = conn.prepareStatement(SQL);
+        reader.getMaxFieldSize();
+        reader.getMaxRows();
+        reader.getQueryTimeout();
+        reader.getWarnings();
+        reader.getUpdateCount();
+        reader.getFetchDirection();
+        reader.getFetchSize();
+        reader.getResultSetConcurrency();
+        reader.getResultSetType();
+        reader.getConnection();
+        reader.getResultSetHoldability();
+        reader.isPoolable();
+        assertThrows(SQLFeatureNotSupportedException.class, () -> reader.isCloseOnCompletion());
+        reader.getMetaData();
+        assertThrows(SQLFeatureNotSupportedException.class, () -> reader.getParameterMetaData());
+        reader.isWrapperFor(PreparedStatement.class);
+        reader.unwrap(PreparedStatement.class);
+        reader.close();
+
+        assertTrue(cached(conn).u_stmt.hasBatch());
+        assertEquals(1, first.getMaxRows());
+    }
+
+    /** Reading is not using: the prepare left open does not become the one that used it last. */
+    @Test
+    public void aPrepareLeftOpenThatOnlyReadsDoesNotKeepWhatTheOthersLeave() throws Exception {
+        CUBRIDConnection conn = newConnection();
+        PreparedStatement leftOpen = prepare(conn);
+        PreparedStatement second = conn.prepareStatement(SQL);
+        second.setInt(1, 1);
+        second.addBatch();
+        second.setMaxRows(1);
+        leftOpen.getQueryTimeout();
+
+        second.close();
+
+        PreparedStatement third = conn.prepareStatement(SQL);
+        assertEquals(0, third.executeBatch().length);
+        assertEquals(0, third.getMaxRows());
+    }
+
+    /** As on a closed statement that is not cached: the two calls that cannot throw do nothing. */
+    @Test
+    public void aClosedPrepareDoesNotChangeTheStatementOfTheNext() throws Exception {
+        CUBRIDConnection conn = newConnection();
+        PreparedStatement leftOpen = prepare(conn);
+        CUBRIDPreparedStatement closed = (CUBRIDPreparedStatement) conn.prepareStatement(SQL);
+        closed.close();
+        PreparedStatement second = conn.prepareStatement(SQL);
+        second.setMaxRows(1);
+
+        closed.setQueryInfo(true);
+        closed.setOnlyQueryPlan(true);
+
+        assertFalse(cached(conn).query_info_flag);
+        assertFalse(cached(conn).only_query_plan);
+        second.close();
+        assertEquals(0, leftOpen.getMaxRows());
     }
 
     /** As the close() of a statement that is not cached: the result set closes, autocommit ends. */
@@ -474,6 +549,46 @@ public final class CachedPreparedStatementCloseTest {
         assertEquals(0, cached.getMaxRows());
     }
 
+    /** As in core: the close() of the prepare that ran the execution closes its result set. */
+    @Test
+    public void loadBalanceCloseEndsTheExecutionOfItsPrepare() throws Exception {
+        CUBRIDConnection conn = LbTestAccess.newLoadBalanceConnection(LbTestSettings.defaults());
+        LBPreparedStatement cached = loadBalanceCachedSelect(conn);
+        PhysicalSelect physical = new PhysicalSelect();
+        cached.setPsProvider(physical);
+        PreparedStatement leftOpen = new CUBRIDCachedPreparedStatement(conn, cached);
+        PreparedStatement stmt = new CUBRIDCachedPreparedStatement(conn, cached);
+        stmt.setInt(1, 7);
+        stmt.executeQuery();
+        assertEquals(0, physical.closedResultSets);
+
+        stmt.close();
+
+        assertEquals(1, physical.closedResultSets);
+        assertFalse(leftOpen.isClosed());
+        assertFalse(cached.isClosed());
+    }
+
+    /** As in core: a prepare that did not run the execution leaves its result set to the other. */
+    @Test
+    public void loadBalanceCloseLeavesTheResultSetOfAnotherPrepare() throws Exception {
+        CUBRIDConnection conn = LbTestAccess.newLoadBalanceConnection(LbTestSettings.defaults());
+        LBPreparedStatement cached = loadBalanceCachedSelect(conn);
+        PhysicalSelect physical = new PhysicalSelect();
+        cached.setPsProvider(physical);
+        PreparedStatement reading = new CUBRIDCachedPreparedStatement(conn, cached);
+        reading.setInt(1, 7);
+        reading.executeQuery();
+        PreparedStatement other = new CUBRIDCachedPreparedStatement(conn, cached);
+        other.setInt(1, 8);
+
+        other.close();
+        assertEquals(0, physical.closedResultSets);
+
+        reading.close();
+        assertEquals(1, physical.closedResultSets);
+    }
+
     @Test
     public void loadBalanceCloseClosesAStatementAnotherOneReplacedInTheCache() throws Exception {
         CUBRIDConnection conn = LbTestAccess.newLoadBalanceConnection(LbTestSettings.defaults());
@@ -537,6 +652,66 @@ public final class CachedPreparedStatementCloseTest {
         conn.prepStmtCache = new UPreparedStatementCache<String, PreparedStatement>(10);
         conn.prepStmtCache.put(SQL, stmt);
         return stmt;
+    }
+
+    private static LBPreparedStatement loadBalanceCachedSelect(CUBRIDConnection conn)
+            throws SQLException {
+        LBPreparedStatement stmt = (LBPreparedStatement) conn.prepareStatement(SELECT);
+        conn.prepStmtCache = new UPreparedStatementCache<String, PreparedStatement>(10);
+        conn.prepStmtCache.put(SELECT, stmt);
+        return stmt;
+    }
+
+    /**
+     * The physical statement of a load-balancing one: counts the result sets it gave and closed.
+     */
+    private static final class PhysicalSelect implements LBPreparedStatement.PhysicalPsProvider {
+        int closedResultSets;
+
+        private final PreparedStatement statement =
+                new FakePhysicalPreparedStatement() {
+                    @Override
+                    protected Object dispatch(String name, Object[] args) {
+                        return "executeQuery".equals(name) ? resultSet() : null;
+                    }
+                };
+
+        private ResultSet resultSet() {
+            return (ResultSet)
+                    Proxy.newProxyInstance(
+                            ResultSet.class.getClassLoader(),
+                            new Class<?>[] {ResultSet.class},
+                            new InvocationHandler() {
+                                private boolean closed;
+
+                                public Object invoke(Object proxy, Method method, Object[] args) {
+                                    if ("close".equals(method.getName()) && !closed) {
+                                        closed = true;
+                                        closedResultSets++;
+                                    }
+                                    if ("isClosed".equals(method.getName())) {
+                                        return Boolean.valueOf(closed);
+                                    }
+                                    if (Boolean.TYPE.equals(method.getReturnType())) {
+                                        return Boolean.FALSE;
+                                    }
+                                    if (Integer.TYPE.equals(method.getReturnType())) {
+                                        return Integer.valueOf(0);
+                                    }
+                                    return null;
+                                }
+                            });
+        }
+
+        public PreparedStatement getPreparedStatement(RouteTarget target, String rawSql) {
+            return statement;
+        }
+
+        public void prepareOnBoundReadEndpoint(String rawSql) {}
+
+        public void prepareOnWriteEndpoint(String rawSql) {}
+
+        public void closePrepStmts() {}
     }
 
     /**
