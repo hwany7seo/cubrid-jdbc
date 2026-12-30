@@ -65,6 +65,7 @@ import org.junit.Test;
 public final class CachedPreparedStatementCloseTest {
 
     private static final String SQL = "INSERT INTO t VALUES (?)";
+    private static final String SELECT = "SELECT 1 FROM t WHERE a = ?";
 
     /** No PREPARE reply waits on the socket for the second prepare: the cache answers it. */
     @Test
@@ -130,6 +131,139 @@ public final class CachedPreparedStatementCloseTest {
         second.close();
         assertFalse(cached(conn).isClosed());
         assertFalse(cached(conn).u_stmt.hasBatch());
+    }
+
+    @Test
+    public void theNextPrepareGetsTheSettingsOfANewStatement() throws Exception {
+        CUBRIDConnection conn = newConnection();
+        CUBRIDPreparedStatement first = (CUBRIDPreparedStatement) prepare(conn);
+        first.setMaxRows(1);
+        first.setMaxFieldSize(2);
+        first.setQueryTimeout(3);
+        first.setFetchSize(4);
+        first.setPoolable(false);
+        first.setQueryInfo(true);
+        first.setOnlyQueryPlan(true);
+        first.close();
+
+        PreparedStatement second = conn.prepareStatement(SQL);
+
+        assertEquals(0, second.getMaxRows());
+        assertEquals(0, second.getMaxFieldSize());
+        assertEquals(0, second.getQueryTimeout());
+        assertEquals(0, second.getFetchSize());
+        assertTrue(second.isPoolable());
+        assertFalse(cached(conn).query_info_flag);
+        assertFalse(cached(conn).only_query_plan);
+    }
+
+    /** One prepare is never closed. Those that are closed still leave nothing for the next one. */
+    @Test
+    public void aPrepareLeftOpenDoesNotKeepWhatTheOthersLeave() throws Exception {
+        CUBRIDConnection conn = newConnection();
+        PreparedStatement leftOpen = prepare(conn);
+        leftOpen.setInt(1, 0);
+        PreparedStatement second = conn.prepareStatement(SQL);
+        second.setInt(1, 1);
+        second.addBatch();
+        second.setMaxRows(1);
+
+        second.close();
+
+        assertFalse(leftOpen.isClosed());
+        PreparedStatement third = conn.prepareStatement(SQL);
+        assertEquals(0, third.executeBatch().length);
+        assertEquals(0, third.getMaxRows());
+        SQLException e = assertThrows(SQLException.class, () -> third.addBatch());
+        assertEquals(UErrorCode.ER_NOT_BIND, e.getErrorCode());
+    }
+
+    /** The two share the statement: the close of the one that used it last clears it for both. */
+    @Test
+    public void aPrepareThatDidNotUseTheStatementLastLeavesItAsItIs() throws Exception {
+        CUBRIDConnection conn = newConnection();
+        PreparedStatement first = prepare(conn);
+        PreparedStatement second = conn.prepareStatement(SQL);
+        first.setInt(1, 1);
+        second.setInt(1, 2);
+        second.addBatch();
+
+        first.close();
+        assertTrue(cached(conn).u_stmt.hasBatch());
+
+        PreparedStatement third = conn.prepareStatement(SQL);
+        third.setMaxRows(1);
+        third.close();
+        assertFalse(cached(conn).u_stmt.hasBatch());
+        assertFalse(second.isClosed());
+    }
+
+    /** As the close() of a statement that is not cached: the result set closes, autocommit ends. */
+    @Test
+    public void closeEndsTheExecutionOfItsPrepare() throws Exception {
+        CUBRIDConnection conn = newConnection();
+        PreparedStatement leftOpen = prepareSelect(conn);
+        PreparedStatement stmt = conn.prepareStatement(SELECT);
+        stmt.setInt(1, 7);
+        socket(conn).replyNext(executedSelectWithNoRow());
+        ResultSet rs = stmt.executeQuery();
+        int commits = socket(conn).commits();
+
+        stmt.close();
+
+        assertTrue(rs.isClosed());
+        assertEquals(commits + 1, socket(conn).commits());
+        assertFalse(leftOpen.isClosed());
+        assertFalse(cachedSelect(conn).isClosed());
+    }
+
+    /** A result set closed before its statement ended the execution: close() does not again. */
+    @Test
+    public void closeAfterTheResultSetEndsNothingMore() throws Exception {
+        CUBRIDConnection conn = newConnection();
+        PreparedStatement stmt = prepareSelect(conn);
+        stmt.setInt(1, 7);
+        socket(conn).replyNext(executedSelectWithNoRow());
+        stmt.executeQuery().close();
+        int commits = socket(conn).commits();
+
+        stmt.close();
+
+        assertEquals(commits, socket(conn).commits());
+    }
+
+    @Test
+    public void closeAfterTheConnectionClosedDoesNotFail() throws Exception {
+        CUBRIDConnection conn = newConnection();
+        PreparedStatement leftOpen = prepareSelect(conn);
+        PreparedStatement stmt = conn.prepareStatement(SELECT);
+        stmt.setInt(1, 7);
+        socket(conn).replyNext(executedSelectWithNoRow());
+        stmt.executeQuery();
+
+        conn.close();
+
+        stmt.close();
+        leftOpen.close();
+        assertTrue(stmt.isClosed());
+    }
+
+    /** Another prepare bound a value since and closes: the result set is not its own to close. */
+    @Test
+    public void closeLeavesTheResultSetOfAnotherPrepare() throws Exception {
+        CUBRIDConnection conn = newConnection();
+        PreparedStatement reader = prepareSelect(conn);
+        reader.setInt(1, 7);
+        socket(conn).replyNext(executedSelectWithNoRow());
+        ResultSet rs = reader.executeQuery();
+        PreparedStatement other = conn.prepareStatement(SELECT);
+        other.setInt(1, 8);
+
+        other.close();
+        assertFalse(rs.isClosed());
+
+        reader.close();
+        assertTrue(rs.isClosed());
     }
 
     /** rs.getStatement().close() must close the prepare, not go to the cached statement. */
@@ -302,6 +436,45 @@ public final class CachedPreparedStatementCloseTest {
     }
 
     @Test
+    public void loadBalanceNextPrepareGetsTheSettingsOfANewStatement() throws Exception {
+        CUBRIDConnection conn = LbTestAccess.newLoadBalanceConnection(LbTestSettings.defaults());
+        LBPreparedStatement cached = loadBalanceCached(conn);
+        PreparedStatement stmt = new CUBRIDCachedPreparedStatement(conn, cached);
+        stmt.setMaxRows(1);
+        stmt.setMaxFieldSize(2);
+        stmt.setQueryTimeout(3);
+        stmt.setFetchSize(4);
+        stmt.setPoolable(false);
+
+        stmt.close();
+
+        assertEquals(0, cached.getMaxRows());
+        assertEquals(0, cached.getMaxFieldSize());
+        assertEquals(0, cached.getQueryTimeout());
+        assertEquals(0, cached.getFetchSize());
+        assertTrue(cached.isPoolable());
+    }
+
+    @Test
+    public void loadBalancePrepareLeftOpenDoesNotKeepWhatTheOthersLeave() throws Exception {
+        CUBRIDConnection conn = LbTestAccess.newLoadBalanceConnection(LbTestSettings.defaults());
+        LBPreparedStatement cached = loadBalanceCached(conn);
+        PreparedStatement leftOpen = new CUBRIDCachedPreparedStatement(conn, cached);
+        leftOpen.setInt(1, 0);
+        PreparedStatement second = new CUBRIDCachedPreparedStatement(conn, cached);
+        second.setInt(1, 1);
+        second.addBatch();
+        second.setMaxRows(1);
+
+        second.close();
+
+        assertFalse(leftOpen.isClosed());
+        assertEquals(0, cached.executeBatch().length);
+        assertEquals(0, StatementTestAccess.boundParameters(cached));
+        assertEquals(0, cached.getMaxRows());
+    }
+
+    @Test
     public void loadBalanceCloseClosesAStatementAnotherOneReplacedInTheCache() throws Exception {
         CUBRIDConnection conn = LbTestAccess.newLoadBalanceConnection(LbTestSettings.defaults());
         LBPreparedStatement dropped = loadBalanceCached(conn);
@@ -331,6 +504,15 @@ public final class CachedPreparedStatementCloseTest {
     private static PreparedStatement prepare(CUBRIDConnection conn) throws SQLException {
         socket(conn).replyNext(prepared(CUBRIDCommandType.CUBRID_STMT_INSERT, -1));
         return conn.prepareStatement(SQL);
+    }
+
+    private static PreparedStatement prepareSelect(CUBRIDConnection conn) throws SQLException {
+        socket(conn).replyNext(prepared(CUBRIDCommandType.CUBRID_STMT_SELECT, -1));
+        return conn.prepareStatement(SELECT);
+    }
+
+    private static CUBRIDPreparedStatement cachedSelect(CUBRIDConnection conn) {
+        return (CUBRIDPreparedStatement) conn.prepStmtCache.get(SELECT);
     }
 
     private static PreparedStatement prepareClosingCursorsAtCommit(CUBRIDConnection conn)

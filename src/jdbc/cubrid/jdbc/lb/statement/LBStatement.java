@@ -903,6 +903,46 @@ public class LBStatement extends CUBRIDStatement {
         currentExecStmt = next;
     }
 
+    /**
+     * For a cached statement, closed by the prepare that ran its last execution: the execution ends
+     * as core ends it on close(), its result set closed.
+     */
+    protected void endExecution() {
+        if (lastRs == null) {
+            return;
+        }
+        try {
+            lastRs.close();
+        } catch (SQLException ignored) {
+            // the leg it came from is gone; nothing is left to close
+        }
+        lastRs = null;
+    }
+
+    /**
+     * For a cached statement the next prepare of its SQL gets: the settings and the answers of a
+     * new statement. A result set another prepare still reads keeps the statement it came from.
+     */
+    protected void asNewlyPrepared() throws SQLException {
+        countStmt = null;
+        keysStmt = null;
+        if (lastRs == null) {
+            lastExecStmt = null;
+            currentExecStmt = null;
+        }
+
+        setMaxRows(0);
+        setMaxFieldSize(0);
+        setQueryTimeout(0);
+        setFetchSize(0);
+        if (resultSetType != ResultSet.TYPE_FORWARD_ONLY) {
+            setFetchDirection(ResultSet.FETCH_FORWARD);
+        }
+        setEscapeProcessing(true);
+        setQueryInfoChecked(false);
+        setOnlyQueryPlanChecked(false);
+    }
+
     protected Statement getLastExecStmt() {
         return lastExecStmt;
     }

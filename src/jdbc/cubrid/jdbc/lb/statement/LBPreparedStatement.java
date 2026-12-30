@@ -105,6 +105,10 @@ public class LBPreparedStatement extends CUBRIDPreparedStatement {
     private final SqlCaches sqlCaches;
     // The prepares the statement cache gave this statement to and that have not closed it.
     private int users;
+    // Of those prepares: the one that called this statement last, and the one whose execution it
+    // holds.
+    private volatile CUBRIDPreparedStatement lastUser;
+    private CUBRIDPreparedStatement executedBy;
 
     public LBPreparedStatement(LoadBalanceConnection lbConnection, String sql) throws SQLException {
         this(lbConnection, sql, new LBStatement(lbConnection));
@@ -706,29 +710,45 @@ public class LBPreparedStatement extends CUBRIDPreparedStatement {
         users++;
     }
 
+    /** As in core: a prepare the statement cache gave this statement to calls it. */
+    @Override
+    protected void usedBy(final CUBRIDPreparedStatement prepare) {
+        lastUser = prepare;
+    }
+
     /**
-     * As in core: the last prepare to close this statement leaves it as if newly prepared, or
-     * closes the statement the cache holds no more.
+     * As in core: the prepare that ran the last execution ends it, and the one that used the
+     * statement last leaves it as if newly prepared. The last prepare to close does both, or closes
+     * the statement the cache holds no more.
      */
     @Override
-    protected void release() throws SQLException {
+    protected void release(final CUBRIDPreparedStatement prepare) throws SQLException {
+        final boolean last;
         synchronized (this) {
             if (users > 0) {
                 users--;
             }
-            if (users > 0) {
-                return;
-            }
+            last = users == 0;
         }
         if (statementDelegate.isClosed()) {
             return;
         }
-        if (ownerConn.isStatementCached(sql, this)) {
-            batchedBinders.clear();
-            parameterBinder.clear();
+        if (last && !ownerConn.isStatementCached(sql, this)) {
+            closeNow();
             return;
         }
-        closeNow();
+
+        if (last || executedBy == prepare) {
+            executedBy = null;
+            statementDelegate.endExecution();
+        }
+        if (last || lastUser == prepare) {
+            lastUser = null;
+            batchedBinders.clear();
+            parameterBinder.clear();
+            statementDelegate.asNewlyPrepared();
+            setPoolable(true); // the one setting this statement keeps itself
+        }
     }
 
     private void closeNow() throws SQLException {
@@ -1196,6 +1216,7 @@ public class LBPreparedStatement extends CUBRIDPreparedStatement {
         PreparedStatement ps =
                 phyPsProvider.getPreparedStatement(statementDelegate.effectiveTarget(target), sql);
         rememberPrepared(ps);
+        executedBy = lastUser;
         // The physical PS comes from the session cache, so statement attributes (queryTimeout,
         // maxRows, fetchSize, maxFieldSize, escapeProcessing) are re-applied on every execution:
         // another logical PS sharing the endpoint may have changed them.

@@ -84,7 +84,7 @@ public class CUBRIDCachedPreparedStatement extends CUBRIDPreparedStatement {
             if (is_closed) return;
             is_closed = true;
         }
-        cached.release();
+        cached.release(this);
     }
 
     /** Closed by its prepare, or with the cached statement: its connection closed, for one. */
@@ -95,6 +95,7 @@ public class CUBRIDCachedPreparedStatement extends CUBRIDPreparedStatement {
 
     private CUBRIDPreparedStatement open() throws SQLException {
         checkIsOpen();
+        cached.usedBy(this);
         return cached;
     }
 
@@ -332,11 +333,13 @@ public class CUBRIDCachedPreparedStatement extends CUBRIDPreparedStatement {
 
     @Override
     public void setQueryInfo(boolean value) {
+        cached.usedBy(this);
         cached.setQueryInfo(value);
     }
 
     @Override
     public void setOnlyQueryPlan(boolean value) {
+        cached.usedBy(this);
         cached.setOnlyQueryPlan(value);
     }
 
