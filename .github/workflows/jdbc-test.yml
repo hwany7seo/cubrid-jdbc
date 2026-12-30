@@ -31,11 +31,11 @@ name: JDBC test
 # pushed one, if there is one, else develop.
 #
 # The test cases are private and the logs of this repository are public: CTP's output is never
-# printed here, and neither it nor the test cases may go into a cache or an artifact. The output goes
-# to a branch of the private repository <owner>/cubrid-driver-ci-logs, see keep-logs.sh.
+# printed here, and neither it nor the test cases may go into a cache or an artifact. The exception is
+# the artifact failed-tests-<attempt>, kept for 7 days: the first lines of what each failed test left.
+# Everyone with a GitHub account can download it.
 #
 # Secret TC_DEPLOY_KEY: private half of a read-only deploy key of <owner>/cubrid-testcases-private.
-# Secret LOG_DEPLOY_KEY: private half of a deploy key of <owner>/cubrid-driver-ci-logs that may write.
 
 on:
   push:
@@ -69,7 +69,6 @@ defaults:
 
 env:
   TC_REPO: ${{ github.repository_owner }}/cubrid-testcases-private
-  LOG_REPO: ${{ github.repository_owner }}/cubrid-driver-ci-logs
   # From https://api.github.com/meta
   GITHUB_HOST_KEY: github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
 
@@ -89,7 +88,6 @@ jobs:
       tc_sha: ${{ steps.testcases.outputs.tc_sha }}
       build_image: ${{ steps.resolve.outputs.build_image }}
       test_image: ${{ steps.resolve.outputs.test_image }}
-      date: ${{ steps.resolve.outputs.date }}
     steps:
       - name: Read the engine commit of the previous run
         if: github.event_name == 'push' && github.run_attempt == 1
@@ -160,7 +158,6 @@ jobs:
             echo "testtools_sha=$testtools"
             echo "build_image=cubridci/cubridci@$build"
             echo "test_image=cubridci/cubridci@$test"
-            echo "date=$(date -u +%F)"
           } | tee -a "$GITHUB_OUTPUT"
 
       # Here rather than in the test job: a wrong branch or key should not cost an engine build.
@@ -276,7 +273,6 @@ jobs:
       TESTTOOLS_SHA: ${{ needs.gate.outputs.testtools_sha }}
       TC_BRANCH: ${{ needs.gate.outputs.tc_branch }}
       TC_SHA: ${{ needs.gate.outputs.tc_sha }}
-      LOG_BRANCH: ${{ github.event.repository.name }}/${{ needs.gate.outputs.date }}_${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Restore the engine
         uses: actions/cache/restore@v4
@@ -364,7 +360,7 @@ jobs:
           DRIVER_SHA: ${{ github.sha }}
         run: |
           python3 - <<'EOF'
-          import os, pathlib, re, shutil, sys
+          import os, pathlib, re, sys
           logs = pathlib.Path("home/cubrid-testtools/CTP/result/jdbc/current_runtime_logs")
           def read(path):
               path = pathlib.Path(path)
@@ -404,19 +400,19 @@ jobs:
           text = "\n".join(out)
           print(text)
 
-          # For the private repository: the output of each failed test, and everything.
-          kept = pathlib.Path("logs")
-          (kept / "full").mkdir(parents=True)
-          for path in ("ctp.log", logs / "run_case_details.log"):
-              if pathlib.Path(path).is_file():
-                  shutil.copy(path, kept / "full")
+          # Public for a week: the message of each failed test and the first lines after it.
+          most = 30
+          excerpts = []
           for part in re.split(r"^(?=\[TESTCASE\]: )", details, flags=re.M)[1:]:
               nok_part = re.match(r"\[TESTCASE\]: \S*/src/(\S+)\.java => (\w+)\(\) => NOK\s*$", part, re.M)
               if nok_part:
-                  path = kept / "failed" / f"{nok_part[1].replace('/', '.')}.{nok_part[2]}.log"
-                  path.parent.mkdir(exist_ok=True)
-                  path.write_text(part, "utf-8")
-          (kept / "README.md").write_text(text + "\n", "utf-8")
+                  lines = [line[:300] for line in part.partition("[RUNTIME LOG]:")[2].splitlines()
+                           if line.strip() and line.strip("=")]
+                  if len(lines) > most:
+                      lines[most:] = [f"... {len(lines) - most} more lines"]
+                  excerpts += ["", f"##### {nok_part[1].replace('/', '.')}.{nok_part[2]}", *lines]
+          if excerpts:
+              pathlib.Path("failed-tests.txt").write_text("\n".join([text, *excerpts]) + "\n", "utf-8")
 
           with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
               f.write(text + "\n")
@@ -426,15 +422,20 @@ jobs:
           sys.exit(0 if ok else 1)
           EOF
 
-      - uses: actions/checkout@v4
+      - name: Keep the excerpts for a week
+        id: excerpts
         if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
         with:
-          sparse-checkout: .github/scripts
-          persist-credentials: false
-          path: ci
+          name: failed-tests-${{ github.run_attempt }}
+          path: failed-tests.txt
+          retention-days: 7
+          if-no-files-found: ignore
 
-      - name: Keep the logs in the private repository
-        if: ${{ !cancelled() }}
+      - name: Link the excerpts
+        if: ${{ !cancelled() && steps.excerpts.outputs.artifact-url }}
         env:
-          LOG_DEPLOY_KEY: ${{ secrets.LOG_DEPLOY_KEY }}
-        run: ci/.github/scripts/keep-logs.sh logs last
+          URL: ${{ steps.excerpts.outputs.artifact-url }}
+        run: |
+          echo "Excerpts of the failed tests, for 7 days: $URL" >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=Failed tests::$URL"
