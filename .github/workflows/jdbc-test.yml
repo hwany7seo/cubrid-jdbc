@@ -338,11 +338,55 @@ jobs:
         timeout-minutes: 150
         run: |
           set -euo pipefail
+          # CTP prints only getMessage() of a failure, often just "null". This class comes before JUnit's
+          # on CTP's class path and also says what was thrown and where. Only the class goes to the test
+          # cases: CTP takes every source there for a test.
+          cat > home/Failure.java <<'EOJ'
+          package org.junit.runner.notification;
+
+          import org.junit.runner.Description;
+
+          /** In place of JUnit's, for its getMessage(). */
+          public class Failure {
+              private final Description description;
+              private final Throwable thrown;
+
+              public Failure(Description description, Throwable thrown) {
+                  this.description = description;
+                  this.thrown = thrown;
+              }
+
+              public String getTestHeader() { return description.getDisplayName(); }
+              public Description getDescription() { return description; }
+              public Throwable getException() { return thrown; }
+              public String getTrace() { return getMessage(); }
+              public String toString() { return getTestHeader() + ": " + thrown.getMessage(); }
+
+              public String getMessage() {
+                  StringBuilder text = new StringBuilder();
+                  int depth = 0;
+                  for (Throwable t = thrown; t != null && depth < 4; t = t.getCause(), depth++) {
+                      text.append(depth == 0 ? "" : "\nCaused by: ").append(t);
+                      int frames = 0;
+                      for (StackTraceElement at : t.getStackTrace()) {
+                          String name = at.getClassName();
+                          if (name.startsWith("sun.reflect.") || name.startsWith("java.lang.reflect.") || frames == 12) break;
+                          if (name.startsWith("org.junit.") || name.startsWith("junit.")) continue;
+                          text.append("\n    at ").append(at);
+                          frames++;
+                      }
+                  }
+                  return text.toString();
+              }
+          }
+          EOJ
           cat > home/run-ctp.sh <<'EOS'
           # An installed CUBRID runs with what its cubrid.sh sets.
           . <(sed '/CUBRID=/d' "$CUBRID/share/scripts/cubrid.sh")
           conf=$CTP_HOME/conf/jdbc.conf
           sed -i 's|^scenario=.*|scenario=/home/cubrid-testcases-private/interface/JDBC/test_jdbc|' "$conf"
+          cases=/home/cubrid-testcases-private/interface/JDBC/test_jdbc
+          javac -cp "$(ls $cases/lib/junit-*.jar | head -1)" -d $cases /home/Failure.java || echo "no Failure class"
           ctp.sh jdbc -c "$conf"
           EOS
           # CTP exits 0 whatever the tests did; the next step judges.
@@ -402,12 +446,13 @@ jobs:
 
           # Public for a week: the message of each failed test and the first lines after it.
           most = 30
+          frames = r"\s+at (sun\.reflect|java\.lang\.reflect|org\.junit|junit|com\.navercorp)\."
           excerpts = []
           for part in re.split(r"^(?=\[TESTCASE\]: )", details, flags=re.M)[1:]:
               nok_part = re.match(r"\[TESTCASE\]: \S*/src/(\S+)\.java => (\w+)\(\) => NOK\s*$", part, re.M)
               if nok_part:
                   lines = [line[:300] for line in part.partition("[RUNTIME LOG]:")[2].splitlines()
-                           if line.strip() and line.strip("=")]
+                           if line.strip() and line.strip("=") and not re.match(frames, line)]
                   if len(lines) > most:
                       lines[most:] = [f"... {len(lines) - most} more lines"]
                   excerpts += ["", f"##### {nok_part[1].replace('/', '.')}.{nok_part[2]}", *lines]
