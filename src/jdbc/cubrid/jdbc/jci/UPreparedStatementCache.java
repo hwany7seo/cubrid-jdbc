@@ -52,11 +52,20 @@ public class UPreparedStatementCache {
     /** An open statement of the application, over a handle another prepare may get. */
     public interface Holder {
         /**
-         * @return a statement as newly prepared over the handle of this one, or null while this one
-         *     reads from the CAS
+         * @param closeResult to close the result set this statement still reads from the CAS, and
+         *     give the handle then
+         * @return a statement as newly prepared over the handle of this one, or null if this one
+         *     keeps it
          */
-        UStatement lendHandle();
+        UStatement lendHandle(boolean closeResult);
     }
+
+    /*
+     * How many open statements of one SQL keep a handle each because they still read from the CAS.
+     * Statements nested deeper than this over one SQL are not expected; an application that leaves
+     * result sets half read and closes nothing gets here with its next prepares.
+     */
+    static final int READING_PER_SQL_MAX = 25;
 
     private final int maxSize;
 
@@ -97,12 +106,33 @@ public class UPreparedStatementCache {
         }
 
         ArrayList<Holder> open = holdersOf.get(key);
-        if (open != null) {
-            for (int i = open.size() - 1; i >= 0; i--) {
-                UStatement stmt = open.get(i).lendHandle();
+        if (open == null) {
+            return null;
+        }
+        for (int i = open.size() - 1; i >= 0; i--) {
+            UStatement stmt = open.get(i).lendHandle(false);
+            if (stmt != null) {
+                open.remove(i);
+                if (open.isEmpty()) {
+                    holdersOf.remove(key);
+                }
+                return stmt;
+            }
+        }
+
+        /*
+         * Every open statement of the SQL still reads from the CAS. An application that leaves its
+         * result sets half read and closes nothing would hold one more handle with each prepare,
+         * so past READING_PER_SQL_MAX the statement prepared first gives its handle, and its
+         * result set closes.
+         */
+        if (open.size() >= READING_PER_SQL_MAX) {
+            /* a copy: closing a result set may end a transaction, which changes the holders */
+            for (Holder eldest : new ArrayList<Holder>(open)) {
+                UStatement stmt = eldest.lendHandle(true);
                 if (stmt != null) {
-                    open.remove(i);
-                    if (open.isEmpty()) {
+                    open = holdersOf.get(key);
+                    if (open != null && open.remove(eldest) && open.isEmpty()) {
                         holdersOf.remove(key);
                     }
                     return stmt;

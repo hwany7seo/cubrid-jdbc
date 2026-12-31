@@ -89,8 +89,8 @@ public class CUBRIDPreparedStatement extends CUBRIDStatement implements Prepared
 
     final UPreparedStatementCache.Holder holder =
             new UPreparedStatementCache.Holder() {
-                public UStatement lendHandle() {
-                    return CUBRIDPreparedStatement.this.lendHandle();
+                public UStatement lendHandle(boolean closeResult) {
+                    return CUBRIDPreparedStatement.this.lendHandle(closeResult);
                 }
             };
 
@@ -1201,14 +1201,24 @@ public class CUBRIDPreparedStatement extends CUBRIDStatement implements Prepared
      * something this statement reads: rows of the open result set that are not here yet, or
      * the plan of the query. This statement stays open and has the handle back, or another
      * one, when it executes again: attachHandle ().
+     *
+     * With closeResult too many statements of the SQL read still: the result set closes, as a
+     * statement's does when it executes again.
      */
-    private synchronized UStatement lendHandle() {
+    private synchronized UStatement lendHandle(boolean closeResult) {
         if (is_closed || u_stmt == null || query_info_flag || only_query_plan) {
             return null;
         }
         if (!completed
                 && (current_result_set == null || !current_result_set.holdsRemainingRows())) {
-            return null;
+            if (!closeResult || !u_stmt.canLendHandle()) {
+                return null;
+            }
+            try {
+                complete();
+            } catch (SQLException e) {
+                return null;
+            }
         }
         /* as when its result set closes: only a holdable cursor is closed for itself */
         boolean cursorOpen = !completed && getHoldability() == ResultSet.HOLD_CURSORS_OVER_COMMIT;

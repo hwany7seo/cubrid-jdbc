@@ -312,7 +312,7 @@ public class UStatement implements AutoCloseable {
      * prepare of that SQL can have the handle. The caller sees to the rows of an open result set:
      * {@link #holdsRemainingRows}.
      */
-    private boolean canLendHandle() {
+    public synchronized boolean canLendHandle() {
         if (!isReusable() || handleLent || statementType != NORMAL) {
             return false;
         }
