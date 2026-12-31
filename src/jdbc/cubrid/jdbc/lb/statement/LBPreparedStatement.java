@@ -690,7 +690,7 @@ public class LBPreparedStatement extends CUBRIDPreparedStatement {
 
     @Override
     public void close() throws SQLException {
-        if (statementDelegate.isClosed() || ownerConn.isStatementCached(sql)) {
+        if (statementDelegate.isClosed()) {
             return;
         }
         try {

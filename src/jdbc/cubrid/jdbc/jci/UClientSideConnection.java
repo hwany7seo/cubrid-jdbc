@@ -385,6 +385,7 @@ public class UClientSideConnection extends UConnection {
 
         if (needReconnection == true) return;
 
+        boolean requested = false;
         try {
             if (client != null && getCASInfoStatus() != CAS_INFO_STATUS_INACTIVE) {
                 setBeginTime();
@@ -404,6 +405,7 @@ public class UClientSideConnection extends UConnection {
                     outBuffer.addByte((type == true) ? END_TRAN_COMMIT : END_TRAN_ROLLBACK);
 
                     send_recv_msg();
+                    requested = true;
                     if (getAutoCommit()) {
                         turnOffAutoCommitBySelf();
                     }
@@ -418,6 +420,11 @@ public class UClientSideConnection extends UConnection {
         } catch (Exception e) {
             logException(e);
             errorHandler.setErrorMessage(UErrorCode.ER_UNKNOWN, e.getMessage(), e);
+        }
+
+        /* In auto-commit the CAS ends the transaction with the statement's reply. */
+        if (requested || getAutoCommit()) {
+            transactionEnded(type, requested);
         }
 
         /*

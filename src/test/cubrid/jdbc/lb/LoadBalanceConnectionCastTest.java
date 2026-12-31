@@ -270,6 +270,10 @@ public final class LoadBalanceConnectionCastTest {
      * a Blob or Clob read through it. The first touches {@code u_con} only through {@code
      * createCUBRIDException}, which skips the logging when {@code u_con} is null; the second skips
      * a null {@code u_con} too and asks {@code getAutoCommit}, which this class overrides.
+     *
+     * <p>{@code handleLent} and {@code handleAttached} are called by a prepared statement of the
+     * statement cache, on the connection that prepared it. That is a physical connection: an {@code
+     * LBPreparedStatement} has no server statement and is in no statement cache.
      */
     @Test
     public void packagePrivateMembersAreTheKnownUnreachableSet() {
@@ -295,6 +299,8 @@ public final class LoadBalanceConnectionCastTest {
                         + " createCUBRIDException(UError),"
                         + " createCUBRIDException(int, String, Throwable),"
                         + " createCUBRIDException(int, Throwable), getStreamSessionCount(),"
+                        + " handleAttached(CUBRIDPreparedStatement),"
+                        + " handleLent(CUBRIDPreparedStatement, boolean),"
                         + " isSavepointTopologySupported(),"
                         + " isSchemaSupported(), keepSeqReader(Closeable),"
                         + " lobStreamFailure(IOException), prepare(String, byte),"

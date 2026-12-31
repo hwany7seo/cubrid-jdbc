@@ -140,6 +140,14 @@ public class UStatement implements AutoCloseable {
     private boolean isGeneratedKeys = false;
     private boolean streamRequested = false;
 
+    /* the end of a transaction may have freed, or did free, the handle: UConnection.transactionEnded () */
+    private boolean handleDoubtful = false;
+    private boolean handleFreed = false;
+    /* another statement of the same SQL has the handle now: lendHandle () */
+    private boolean handleLent = false;
+    /* the handle came with the cursor of the statement that lent it still open on the CAS */
+    private boolean cursorInherited = false;
+
     public int result_cache_lifetime;
     private boolean result_cacheable = false;
     private UStmtCache stmt_cache;
@@ -161,12 +169,15 @@ public class UStatement implements AutoCloseable {
         } else {
             init(relatedC, inBuffer, sql, _prepare_flag, true);
         }
+        useResultCache();
+    }
 
+    private void useResultCache() {
         if (result_cacheable
                 && (prepare_flag & UConnection.PREPARE_INCLUDE_OID) == 0
                 && (prepare_flag & UConnection.PREPARE_UPDATABLE) == 0) {
-            UUrlCache url_cache = relatedC.getUrlCache();
-            stmt_cache = url_cache.getStmtCache(sql);
+            UUrlCache url_cache = relatedConnection.getUrlCache();
+            stmt_cache = url_cache.getStmtCache(sql_stmt);
         } else result_cacheable = false;
     }
 
@@ -208,22 +219,225 @@ public class UStatement implements AutoCloseable {
         maxFetchSize = 0;
         realFetched = false;
         isClosed = false;
+        handleDoubtful = handleFreed = handleLent = false;
+        cursorInherited = false;
 
         if (commandTypeIs == CUBRIDCommandType.CUBRID_STMT_CALL_SP)
             columnNumber = parameterNumber + 1;
     }
 
-    public void initToReuse() throws UJciException {
-        commandTypeIs = firstStmtType;
-        isFetchCompleted = false;
-
-        currentFirstCursor = cursorPosition = totalTupleNumber = fetchedTupleNumber = 0;
+    /**
+     * Drops what the last use left, so that the next one finds a statement as newly prepared.
+     *
+     * @return false if it cannot be used again
+     */
+    synchronized boolean clearForReuse() {
+        /* The result sets of several results share the cursor of this statement. */
+        if (!isReusable() || (resultInfo != null && resultInfo.length > 1)) {
+            return false;
+        }
+        if (cursorInherited) {
+            /* nobody executed over the handle since, and the one that left the cursor cannot close it */
+            closeCursor();
+        }
+        clearBatch();
+        clearBind();
+        batchParameter = null;
+        resultInfo = null;
+        stmt_cache_data = null;
+        isAutoCommit = false;
+        isGeneratedKeys = false;
+        streamRequested = false;
+        fetchDirection = 0;
+        fetchSize = DEFAULT_FETCH_SIZE;
         maxFetchSize = 0;
+        isFetchCompleted = false;
         realFetched = false;
-        isClosed = false;
-
-        if (commandTypeIs == CUBRIDCommandType.CUBRID_STMT_CALL_SP)
+        currentFirstCursor = cursorPosition = totalTupleNumber = fetchedTupleNumber = 0;
+        commandTypeIs = firstStmtType;
+        if (commandTypeIs == CUBRIDCommandType.CUBRID_STMT_CALL_SP) {
             columnNumber = parameterNumber + 1;
+        }
+        errorHandler = new UError(relatedConnection);
+        return true;
+    }
+
+    /* A reconnect closes the statements of the lost CAS. */
+    boolean isReusable() {
+        return !isClosed && !handleDoubtful && !handleFreed;
+    }
+
+    boolean isPreparedHoldable() {
+        return (prepare_flag & UConnection.PREPARE_HOLDABLE) != 0;
+    }
+
+    public byte getPrepareFlag() {
+        return prepare_flag;
+    }
+
+    void handleMayBeFreed(boolean freed) {
+        handleDoubtful = true;
+        handleFreed |= freed;
+    }
+
+    /*
+     * Closes a statement nobody uses. The next PREPARE carries the close, which needs no request.
+     * A handle the end of a transaction may have freed is not closed: the CAS may have given its
+     * number to another statement by then.
+     */
+    synchronized void closeIdle() {
+        if (isClosed) {
+            return;
+        }
+        if (hasHandle() && !handleDoubtful) {
+            relatedConnection.deferred_close_handle.add(serverHandler);
+        }
+        close(false);
+    }
+
+    /** False once another statement has the handle, or the end of a transaction freed it. */
+    public boolean hasHandle() {
+        return !handleLent && !handleFreed;
+    }
+
+    /* Nothing of this statement is on the CAS, so a reconnect need not close it. */
+    void forgetHandle() {
+        if (!hasHandle()) {
+            relatedConnection.pooled_ustmts.remove(this);
+        }
+    }
+
+    /**
+     * Whether the CAS keeps nothing for this statement but the prepared SQL, so that another
+     * prepare of that SQL can have the handle. The caller sees to the rows of an open result set:
+     * {@link #holdsRemainingRows}.
+     */
+    private boolean canLendHandle() {
+        if (!isReusable() || handleLent || statementType != NORMAL) {
+            return false;
+        }
+        /* a procedure's OUT values and the results after the first are read through the handle */
+        if (firstStmtType == CUBRIDCommandType.CUBRID_STMT_CALL_SP
+                || (resultInfo != null && resultInfo.length > 1)) {
+            return false;
+        }
+        if (streamRequested || relatedConnection.isStreamOpen()) {
+            return false;
+        }
+        /* the CAS holds a sent upload for the statement that bound it */
+        return !holdsUploads(bindParameter)
+                && (batchParameter == null || !holdsUploads(batchParameter));
+    }
+
+    private static boolean holdsUploads(List<UBindParameter> bindings) {
+        for (UBindParameter b : bindings) {
+            if (holdsUploads(b)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean holdsUploads(UBindParameter b) {
+        if (b == null) {
+            return false;
+        }
+        synchronized (b) {
+            for (int i = 0; i < b.unsentUploads.length; i++) {
+                if (b.unsentUploads[i] > 0 || b.sentUploads[i] > 0) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether the rows of the result that are still to be read are here, so that reading them needs
+     * no fetch: all of them for a cursor that moves back, those from the cursor on for one that
+     * does not.
+     */
+    public synchronized boolean holdsRemainingRows(boolean scrollable) {
+        if (totalTupleNumber <= 0) {
+            return true;
+        }
+        if (currentFirstCursor < 0 || currentFirstCursor + fetchedTupleNumber < totalTupleNumber) {
+            return false;
+        }
+        return !scrollable || currentFirstCursor == 0;
+    }
+
+    /**
+     * Gives the handle to a new statement, which is as newly prepared. This one keeps the rows it
+     * read, its batch and its bound values, and sends the CAS nothing until {@link #takeHandle}.
+     *
+     * @param cursorOpen a result set of this statement is open: its cursor stays on the CAS until
+     *     the handle is executed again
+     * @return null if this statement cannot do without the handle
+     */
+    public synchronized UStatement lendHandle(boolean cursorOpen) {
+        if (!canLendHandle()) {
+            return null;
+        }
+        UStatement taker = new UStatement(relatedConnection, sql_stmt, prepare_flag);
+        taker.takePrepared(this);
+        taker.cursorInherited |= cursorOpen;
+        if (taker.parameterNumber > 0) {
+            taker.bindParameter =
+                    new UBindParameter(taker.parameterNumber, relatedConnection.getDbmsType());
+        }
+        taker.result_cacheable =
+                taker.result_cache_lifetime >= 0 && UJCIManager.result_cache_enable;
+        taker.useResultCache();
+
+        handleLent = true;
+        relatedConnection.pooled_ustmts.remove(this);
+        relatedConnection.pooled_ustmts.add(taker);
+        return taker;
+    }
+
+    /**
+     * Has the handle of a statement prepared for the same SQL from now on. That one is closed here,
+     * not on the CAS. The batch and the bound values of this one stay.
+     */
+    public synchronized void takeHandle(UStatement from) {
+        synchronized (from) {
+            takePrepared(from);
+            from.handleLent = true;
+            from.close(false);
+        }
+        if (!relatedConnection.pooled_ustmts.contains(this)) {
+            relatedConnection.pooled_ustmts.add(this);
+        }
+    }
+
+    /* what PREPARE told of the SQL: the same for every statement over one handle */
+    private void takePrepared(UStatement from) {
+        serverHandler = from.serverHandler;
+        result_cache_lifetime = from.result_cache_lifetime;
+        firstStmtType = commandTypeIs = from.firstStmtType;
+        parameterNumber = from.parameterNumber;
+        isUpdatable = from.isUpdatable;
+        columnNumber = from.columnNumber;
+        columnInfo = from.columnInfo == null ? null : from.columnInfo.clone();
+        colNameToIndex =
+                from.colNameToIndex == null
+                        ? null
+                        : new HashMap<String, Integer>(from.colNameToIndex);
+        handleDoubtful = handleFreed = handleLent = false;
+        cursorInherited = from.cursorInherited;
+    }
+
+    private UStatement(UConnection relatedC, String sql, byte prepareFlag) {
+        relatedConnection = relatedC;
+        outBuffer = relatedC.outBuffer;
+        statementType = NORMAL;
+        errorHandler = new UError(relatedC);
+        sql_stmt = sql;
+        prepare_flag = prepareFlag;
+        fetchSize = DEFAULT_FETCH_SIZE;
+        currentFirstCursor = cursorPosition = totalTupleNumber = fetchedTupleNumber = 0;
+        isClosed = false;
     }
 
     UStatement(UConnection relatedC, CUBRIDOID oid, String attributeName[], UInputBuffer inBuffer)
@@ -732,6 +946,7 @@ public class UStatement implements AutoCloseable {
 
         try {
             if (close_srv_handle
+                    && hasHandle()
                     && (relatedConnection.getAutoCommit() == false
                             || relatedConnection.brokerInfoStatementPooling() == true
                             || ((prepare_flag & UConnection.PREPARE_HOLDABLE) != 0))) {
@@ -804,6 +1019,11 @@ public class UStatement implements AutoCloseable {
         if (relatedConnection.isConnectedToCubrid() == false) {
             return;
         }
+        /* the cursor went when the statement that has the handle now ran, or goes when it does */
+        if (handleLent) {
+            return;
+        }
+        cursorInherited = false;
         /* with a stream open the CAS refuses the close; the cursor goes when its statement runs again or closes */
         if (relatedConnection.isStreamOpen()) {
             return;
@@ -1003,6 +1223,7 @@ public class UStatement implements AutoCloseable {
             writeExecuteRequest(maxField, isScrollable, queryTimeout, cacheData);
             inBuffer = relatedConnection.send_recv_msg();
         }
+        cursorInherited = false;
         if (bindParameter != null) {
             /* the CAS holds the uploads it bound now, and releases them with the statement */
             synchronized (bindParameter) {
@@ -1060,7 +1281,7 @@ public class UStatement implements AutoCloseable {
         flushLobStreams();
         errorHandler = new UError(relatedConnection);
 
-        if (isClosed) {
+        if (isClosed || handleLent) {
             if (relatedConnection.brokerInfoStatementPooling()) {
                 try {
                     reset((byte) 0);
@@ -1267,7 +1488,7 @@ public class UStatement implements AutoCloseable {
         byte additional_prepare_flag;
 
         errorHandler = new UError(relatedConnection);
-        if (isClosed) {
+        if (isClosed || handleLent) {
             if (relatedConnection.brokerInfoStatementPooling()) {
                 try {
                     reset((byte) 0);
@@ -1948,6 +2169,11 @@ public class UStatement implements AutoCloseable {
             origin = CURSOR_SET;
             offset += currentCursor;
         }
+        if (handleLent) {
+            errorHandler.setErrorCode(UErrorCode.ER_IS_CLOSED);
+            cursorPosition = currentCursor;
+            return;
+        }
         try {
             synchronized (relatedConnection) {
                 outBuffer.newRequest(UFunctionCode.CURSOR);
@@ -1983,7 +2209,7 @@ public class UStatement implements AutoCloseable {
         UInputBuffer inBuffer;
 
         errorHandler = new UError(relatedConnection);
-        if (isClosed == true) {
+        if (isClosed == true || handleLent) {
             errorHandler.setErrorCode(UErrorCode.ER_IS_CLOSED);
             return false;
         }
@@ -2085,7 +2311,7 @@ public class UStatement implements AutoCloseable {
         }
 
         errorHandler = new UError(relatedConnection);
-        if (isClosed == true) {
+        if (isClosed == true || handleLent) {
             errorHandler.setErrorCode(UErrorCode.ER_IS_CLOSED);
             return;
         }
@@ -2255,6 +2481,10 @@ public class UStatement implements AutoCloseable {
         if (isClosed == true) {
             errorHandler.setErrorCode(UErrorCode.ER_IS_CLOSED);
             return null;
+        }
+        /* a statement lends its handle only if it was not run for its plan */
+        if (handleLent) {
+            return "";
         }
 
         try {

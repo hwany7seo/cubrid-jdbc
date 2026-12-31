@@ -30,41 +30,192 @@
 
 package cubrid.jdbc.jci;
 
-import java.util.LinkedHashMap;
-import java.util.Map.Entry;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
 
-public class UPreparedStatementCache<K, V> extends LinkedHashMap<K, V> {
-    private static final long serialVersionUID = 1L;
-    protected int maxCacheSize;
+/**
+ * The server statements of a connection that a prepare can have without a PREPARE request. Each
+ * prepare gets a statement of its own, so nothing one of them binds, batches or reads reaches
+ * another; only the handle on the CAS goes from one to the next:
+ *
+ * <ul>
+ *   <li>from a statement the application closed, which is kept here idle, or
+ *   <li>from one it left open that needs the CAS no longer: {@link Holder#lendHandle}.
+ * </ul>
+ *
+ * A statement is idle here or in use, never both. The connection's lock guards it.
+ */
+public class UPreparedStatementCache {
 
-    public UPreparedStatementCache(int maxCacheSize) {
-        super(maxCacheSize, 0.75F, true);
-        this.maxCacheSize = maxCacheSize;
+    /** An open statement of the application, over a handle another prepare may get. */
+    public interface Holder {
+        /**
+         * @return a statement as newly prepared over the handle of this one, or null while this one
+         *     reads from the CAS
+         */
+        UStatement lendHandle();
     }
 
-    @Override
-    public V get(Object key) {
-        synchronized (this) {
-            return super.get(key);
+    private final int maxSize;
+
+    /* by SQL and prepare flags, the one closed last at the end */
+    private final HashMap<String, ArrayList<UStatement>> idleOf =
+            new HashMap<String, ArrayList<UStatement>>();
+
+    /* all of them, the one closed longest ago first */
+    private final LinkedHashSet<UStatement> idle = new LinkedHashSet<UStatement>();
+
+    /* the open ones that have a handle, the one prepared last at the end */
+    private final HashMap<String, ArrayList<Holder>> holdersOf =
+            new HashMap<String, ArrayList<Holder>>();
+
+    public UPreparedStatementCache(int maxSize) {
+        this.maxSize = maxSize;
+    }
+
+    /**
+     * A statement over a handle prepared with this SQL and these flags, or null if a PREPARE is
+     * needed: every open statement of the SQL still reads its result from the CAS.
+     */
+    public UStatement take(String sql, byte prepareFlag) {
+        String key = key(sql, prepareFlag);
+
+        ArrayList<UStatement> closed = idleOf.get(key);
+        while (closed != null) {
+            UStatement stmt = closed.remove(closed.size() - 1);
+            if (closed.isEmpty()) {
+                idleOf.remove(key);
+                closed = null;
+            }
+            idle.remove(stmt);
+            if (stmt.isReusable()) {
+                return stmt;
+            }
+            stmt.closeIdle();
+        }
+
+        ArrayList<Holder> open = holdersOf.get(key);
+        if (open != null) {
+            for (int i = open.size() - 1; i >= 0; i--) {
+                UStatement stmt = open.get(i).lendHandle();
+                if (stmt != null) {
+                    open.remove(i);
+                    if (open.isEmpty()) {
+                        holdersOf.remove(key);
+                    }
+                    return stmt;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** An open statement got this handle: a later prepare of the SQL asks it for the handle. */
+    public void hold(Holder holder, UStatement stmt) {
+        if (maxSize <= 0) {
+            return;
+        }
+        String key = key(stmt.getQuery(), stmt.getPrepareFlag());
+        ArrayList<Holder> open = holdersOf.get(key);
+        if (open == null) {
+            open = new ArrayList<Holder>(1);
+            holdersOf.put(key, open);
+        }
+        if (!open.contains(holder)) {
+            open.add(holder);
         }
     }
 
-    @Override
-    public V put(K key, V value) {
-        synchronized (this) {
-            return super.put(key, value);
+    /**
+     * The application closed the statement. Its handle is kept for the next prepare of the SQL, and
+     * the handle kept longest goes if there are too many.
+     *
+     * @return false if the statement cannot be used again: the caller closes it
+     */
+    public boolean give(Holder holder, UStatement stmt) {
+        String key = key(stmt.getQuery(), stmt.getPrepareFlag());
+        ArrayList<Holder> open = holdersOf.get(key);
+        if (open != null && open.remove(holder) && open.isEmpty()) {
+            holdersOf.remove(key);
+        }
+
+        if (maxSize <= 0 || !stmt.hasHandle() || !stmt.clearForReuse()) {
+            return false;
+        }
+        ArrayList<UStatement> closed = idleOf.get(key);
+        if (closed == null) {
+            closed = new ArrayList<UStatement>(1);
+            idleOf.put(key, closed);
+        }
+        closed.add(stmt);
+        idle.add(stmt);
+
+        if (idle.size() > maxSize) {
+            UStatement eldest = idle.iterator().next();
+            remove(eldest);
+            eldest.closeIdle();
+        }
+        return true;
+    }
+
+    /**
+     * The end of a transaction freed the handle of an open statement, which has nothing to lend
+     * until it prepares again.
+     */
+    public void release(Holder holder, UStatement stmt) {
+        String key = key(stmt.getQuery(), stmt.getPrepareFlag());
+        ArrayList<Holder> open = holdersOf.get(key);
+        if (open != null && open.remove(holder) && open.isEmpty()) {
+            holdersOf.remove(key);
+        }
+        stmt.forgetHandle();
+    }
+
+    /** Closes the statements whose handle went with the transaction that ended. */
+    public void removeUnusable() {
+        for (UStatement stmt : new ArrayList<UStatement>(idle)) {
+            if (!stmt.isReusable()) {
+                remove(stmt);
+                stmt.closeIdle();
+            }
         }
     }
 
-    @Override
-    public V remove(Object key) {
-        synchronized (this) {
-            return super.remove(key);
+    public void clear() {
+        ArrayList<UStatement> all = new ArrayList<UStatement>(idle);
+        idle.clear();
+        idleOf.clear();
+        holdersOf.clear();
+        for (UStatement stmt : all) {
+            stmt.closeIdle();
         }
     }
 
-    @Override
-    protected boolean removeEldestEntry(Entry<K, V> eldest) {
-        return (size() > this.maxCacheSize);
+    /** The number of idle statements. */
+    public int size() {
+        return idle.size();
+    }
+
+    private void remove(UStatement stmt) {
+        idle.remove(stmt);
+        String key = key(stmt.getQuery(), stmt.getPrepareFlag());
+        ArrayList<UStatement> closed = idleOf.get(key);
+        if (closed != null) {
+            for (Iterator<UStatement> it = closed.iterator(); it.hasNext(); ) {
+                if (it.next() == stmt) {
+                    it.remove();
+                    break;
+                }
+            }
+            if (closed.isEmpty()) {
+                idleOf.remove(key);
+            }
+        }
+    }
+
+    private static String key(String sql, byte prepareFlag) {
+        return prepareFlag + ":" + sql;
     }
 }

@@ -57,6 +57,8 @@ public final class StreamSocket extends UConnection {
 
     private int rollbacks;
 
+    private int statementCacheSize;
+
     private boolean autoCommit = true;
 
     private IOException reconnectFailure;
@@ -315,9 +317,24 @@ public final class StreamSocket extends UConnection {
         return true;
     }
 
+    /** As usePreparedStmtCache=true with this preparedStmtCacheSize; set before the connection. */
+    public void cacheStatements(final int size) {
+        statementCacheSize = size;
+    }
+
     @Override
     public int getPrepStmtCacheSize() {
-        return 0;
+        return statementCacheSize;
+    }
+
+    @Override
+    public boolean isPrepStmtCache(final String sql) {
+        return statementCacheSize > 0;
+    }
+
+    /** The handles the next PREPARE tells the CAS to close. */
+    public int handlesToClose() {
+        return deferred_close_handle.size();
     }
 
     public void endTransaction(final boolean commit) {
@@ -326,6 +343,7 @@ public final class StreamSocket extends UConnection {
         } else {
             rollbacks++;
         }
+        transactionEnded(commit, true);
     }
 
     @Override

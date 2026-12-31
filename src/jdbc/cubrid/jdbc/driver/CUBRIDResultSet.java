@@ -268,6 +268,19 @@ public class CUBRIDResultSet implements ResultSet {
         }
     }
 
+    /*
+     * Whether nothing more of this result set is read from the CAS, so that another statement can
+     * have the handle: UPreparedStatementCache.
+     */
+    boolean holdsRemainingRows() {
+        /* not synchronized: the caller has the locks of the connection and the statement */
+        UStatement us = u_stmt;
+        if (is_closed || us == null) {
+            return true;
+        }
+        return !is_updatable && !is_sensitive && us.holdsRemainingRows(is_scrollable);
+    }
+
     private boolean AfterNext() throws SQLException {
         if (u_stmt == null) {
             return false;
